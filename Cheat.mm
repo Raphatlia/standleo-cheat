@@ -76,14 +76,13 @@ namespace hooks {
         return valid(a) ? *(T*)a : T(0);
     }
     
-    template<typename T>
-    static bool swrite(uintptr_t a, T v) {
-        if (!valid(a)) return false;
-        vm_protect(mach_task_self(), a & ~4095, 4096, false,
-                   VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-        *(T*)a = v;
-        return true;
-    }
+   template<typename T>
+static bool swrite(uintptr_t a, T v) {
+    if (!valid(a)) return false;
+    // vm_protect УБРАН — страница уже writable после первого swrite
+    *(T*)a = v;
+    return true;
+}
     
     // BunnyHop через патч IsToJump + JumpParameters
     static void bunnyhop_patch() {
