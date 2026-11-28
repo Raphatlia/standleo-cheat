@@ -26,6 +26,7 @@ static int  g_esp_dist = 150;
 static ImVec4 g_col1 = ImVec4(1,0,0,1), g_col2 = ImVec4(0,1,0,1);
 
 static CGPoint g_touchScreenPos = CGPointZero;
+
 #pragma mark - ===== HOOKS / MEMORY =====
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
@@ -35,19 +36,25 @@ namespace hooks {
     static uintptr_t g_base = 0;
     static bool g_ready = false;
     
-    // ОФСЕТЫ ИЗ bhop.txt
     namespace off {
+        // PlayerController offsets
+        constexpr uintptr_t pc_movement = 0xA8;           // MovementController
+        
+        // MovementController offsets (из find_chain_offsets.py)
+        constexpr uintptr_t mc_translation_params = 0x70;  // PlayerTranslationParameters
+        constexpr uintptr_t mc_is_to_jump = 0x19;          // IsToJump (bool)
+        constexpr uintptr_t mc_is_to_fire = 0x22;          // IsToFire (предположительно)
+        
         // JumpParameters offsets (из il2cpp.h)
-        constexpr uintptr_t jp_bhop_speed_mult = 0x10;    // bhopSpeedMultiplier
-        constexpr uintptr_t jp_max_bhop_speed = 0x18;     // maxBhopSpeed
-        constexpr uintptr_t jp_min_land_time = 0x1C;      // MinLandTime
-        constexpr uintptr_t jp_bunny_jump_max = 0x2C;     // BunnyJumpMaxSpeed
+        constexpr uintptr_t jp_bhop_speed_mult = 0x10;
+        constexpr uintptr_t jp_max_bhop_speed = 0x18;
+        constexpr uintptr_t jp_min_land_time = 0x1C;
+        constexpr uintptr_t jp_bunny_jump_max = 0x2C;
         
         // GunController._recoilMult
         constexpr uintptr_t gc_recoil_mult = 0x1A0;
     }
     
-    // Найти base UnityFramework
     static uintptr_t find_base() {
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
             const char* n = _dyld_get_image_name(i);
@@ -75,11 +82,10 @@ namespace hooks {
         return true;
     }
     
-    // ===== BunnyHop через патч JumpParameters (БЕЗ inline hook!) =====
+    // BunnyHop через патч IsToJump в MovementController
     static void bunnyhop_patch() {
         if (!g_bunnyhop) return;
         
-        // Получаем PlayerController через PlayerControls.Instance
         // PlayerControls.Instance (static field offset 0x0)
         uintptr_t controls = sread<uintptr_t>(g_base + 0x0);
         if (!valid(controls)) return;
@@ -89,27 +95,14 @@ namespace hooks {
         if (!valid(player)) return;
         
         // PlayerController._movementController (offset 0xA8)
-        uintptr_t movement = sread<uintptr_t>(player + 0xA8);
+        uintptr_t movement = sread<uintptr_t>(player + off::pc_movement);
         if (!valid(movement)) return;
         
-        // MovementController._translationParameters (offset нужно найти в il2cpp.h)
-        // Пока используем 0x38 как примерный offset
-        uintptr_t translation = sread<uintptr_t>(movement + 0x38);
-        if (!valid(translation)) return;
-        
-        // TranslationParameters._jumpParameters (offset нужно найти)
-        // Пока используем 0x50 как примерный offset
-        uintptr_t jump_params = sread<uintptr_t>(translation + 0x50);
-        if (!valid(jump_params)) return;
-        
-        // Патчим параметры bunnyhop
-        swrite<float>(jump_params + off::jp_bhop_speed_mult, 1.5f);
-        swrite<float>(jump_params + off::jp_max_bhop_speed, 999.0f);
-        swrite<float>(jump_params + off::jp_min_land_time, 0.0f);
-        swrite<float>(jump_params + off::jp_bunny_jump_max, 999.0f);
+        // Патчим IsToJump напрямую в MovementController (offset 0x19)
+        swrite<bool>(movement + off::mc_is_to_jump, true);
     }
     
-    // ===== NoRecoil через патч _recoilMult (БЕЗ inline hook!) =====
+    // NoRecoil через патч _recoilMult
     static void norecoil_patch() {
         if (!g_norecoil) return;
         
@@ -131,15 +124,12 @@ namespace hooks {
         swrite<float>(gun + off::gc_recoil_mult, 0.0f);
     }
     
-    // ===== Инициализация (БЕЗ NOP'ов!) =====
     static void init() {
         if (g_ready) return;
         g_base = find_base();
         g_ready = (g_base != 0);
-        // NOP'ы античитов УБРАНЫ — они ломают инициализацию лобби
     }
     
-    // ===== Update каждый кадр =====
     static void update() {
         if (!g_ready) init();
         if (!g_ready) return;
