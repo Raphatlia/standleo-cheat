@@ -30,34 +30,43 @@ static CGPoint g_touchScreenPos = CGPointZero;
 #pragma mark - ===== HOOKS / MEMORY =====
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <libkern/OSCacheControl.h>
 #include <cstring>
 
 namespace hooks {
     static uintptr_t g_base = 0;
     static bool g_ready = false;
-    
+
     namespace off {
+        // PlayerControls static Instance field
+        constexpr uintptr_t pc_instance = 0x0;
+        constexpr uintptr_t pc_player_controller = 0x28;
+
         // PlayerController offsets
-        constexpr uintptr_t pc_movement = 0xA8;
-        
-        // MovementController offsets (из find_jump_by_type.py)
-        constexpr uintptr_t mc_is_to_jump = 0x19;           // IsToJump (bool)
-        constexpr uintptr_t mc_translation_params = 0x70;   // PlayerTranslationParameters*
-        
-        // PlayerTranslationParameters → JumpParameters offset
-        // Нужно найти точно, но попробуем 0x50 или 0x60
-        constexpr uintptr_t tr_jump_params = 0x50;
-        
-        // JumpParameters offsets (из il2cpp.h)
+        constexpr uintptr_t player_movement = 0xA8;
+        constexpr uintptr_t player_weaponry = 0x98;
+        constexpr uintptr_t player_aim_controller = 0x90;
+
+        // MovementController offsets
+        constexpr uintptr_t mc_is_to_jump = 0x19;
+        constexpr uintptr_t mc_translation_params = 0x70;
+
+        // PlayerTranslationParameters -> JumpParameters (ПОДТВЕРЖДЁН!)
+        constexpr uintptr_t tp_jump_params = 0x38;
+
+        // JumpParameters поля
         constexpr uintptr_t jp_bhop_speed_mult = 0x10;
         constexpr uintptr_t jp_max_bhop_speed = 0x18;
         constexpr uintptr_t jp_min_land_time = 0x1C;
         constexpr uintptr_t jp_bunny_jump_max = 0x2C;
-        
+
         // GunController._recoilMult
         constexpr uintptr_t gc_recoil_mult = 0x1A0;
+
+        // WeaponryController -> GunController
+        constexpr uintptr_t wc_current_weapon = 0x90;
     }
-    
+
     static uintptr_t find_base() {
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
             const char* n = _dyld_get_image_name(i);
@@ -66,89 +75,107 @@ namespace hooks {
         }
         return 0;
     }
-    
+
     static bool valid(uintptr_t p) {
         return p > 0x100000000ull && p < 0x7fffffffffull;
     }
-    
+
     template<typename T>
     static T sread(uintptr_t a) {
         return valid(a) ? *(T*)a : T(0);
     }
-    
-   template<typename T>
-static bool swrite(uintptr_t a, T v) {
-    if (!valid(a)) return false;
-    // vm_protect УБРАН — страница уже writable после первого swrite
-    *(T*)a = v;
-    return true;
-}
-    
-    // BunnyHop через патч IsToJump + JumpParameters
-    static void bunnyhop_patch() {
+
+    template<typename T>
+    static bool swrite(uintptr_t a, T v) {
+        if (!valid(a)) return false;
+        *(T*)a = v;
+        return true;
+    }
+
+    // Кэш указателей (обновляем раз в секунду для FPS)
+    static uintptr_t cached_player = 0;
+    static uintptr_t cached_movement = 0;
+    static uintptr_t cached_translation = 0;
+    static uintptr_t cached_jump_params = 0;
+    static uintptr_t cached_gun = 0;
+    static double last_cache_time = 0;
+
+    static void cache_chain() {
+        double now = ImGui::GetIO().Time;
+        if (now - last_cache_time < 1.0) return;
+        last_cache_time = now;
+
+        uintptr_t controls = sread<uintptr_t>(g_base + off::pc_instance);
+        if (!valid(controls)) {
+            cached_player = cached_movement = cached_translation = cached_jump_params = cached_gun = 0;
+            return;
+        }
+
+        cached_player = sread<uintptr_t>(controls + off::pc_player_controller);
+        if (!valid(cached_player)) {
+            cached_movement = cached_translation = cached_jump_params = cached_gun = 0;
+            return;
+        }
+
+        cached_movement = sread<uintptr_t>(cached_player + off::player_movement);
+        if (!valid(cached_movement)) {
+            cached_translation = cached_jump_params = cached_gun = 0;
+            return;
+        }
+
+        cached_translation = sread<uintptr_t>(cached_movement + off::mc_translation_params);
+        if (!valid(cached_translation)) {
+            cached_jump_params = cached_gun = 0;
+            return;
+        }
+
+        cached_jump_params = sread<uintptr_t>(cached_translation + off::tp_jump_params);
+
+        uintptr_t weaponry = sread<uintptr_t>(cached_player + off::player_weaponry);
+        cached_gun = valid(weaponry) ? sread<uintptr_t>(weaponry + off::wc_current_weapon) : 0;
+    }
+
+    // BunnyHop через IsToJump + JumpParameters
+    static void bunnyhop() {
         if (!g_bunnyhop) return;
-        
-        // PlayerControls.Instance (static field offset 0x0)
-        uintptr_t controls = sread<uintptr_t>(g_base + 0x0);
-        if (!valid(controls)) return;
-        
-        // PlayerControls._playerController (offset 0x28)
-        uintptr_t player = sread<uintptr_t>(controls + 0x28);
-        if (!valid(player)) return;
-        
-        // PlayerController._movementController (offset 0xA8)
-        uintptr_t movement = sread<uintptr_t>(player + off::pc_movement);
-        if (!valid(movement)) return;
-        
-        // Патчим IsToJump напрямую (offset 0x19) — ЭТО РАБОТАЕТ!
-        swrite<bool>(movement + off::mc_is_to_jump, true);
-        
-        // Патчим JumpParameters для ускорения (offset 0x50 — нужно проверить)
-        uintptr_t translation = sread<uintptr_t>(movement + off::mc_translation_params);
-        if (!valid(translation)) return;
-        
-        uintptr_t jump_params = sread<uintptr_t>(translation + off::tr_jump_params);
-        if (!valid(jump_params)) return;
-        
-        swrite<float>(jump_params + off::jp_bhop_speed_mult, 1.5f);
-        swrite<float>(jump_params + off::jp_max_bhop_speed, 999.0f);
-        swrite<float>(jump_params + off::jp_min_land_time, 0.0f);
-        swrite<float>(jump_params + off::jp_bunny_jump_max, 999.0f);
+        if (!valid(cached_movement)) return;
+
+        // Форсим прыжок
+        swrite<bool>(cached_movement + off::mc_is_to_jump, true);
+
+        // Патчим параметры для ускорения
+        if (valid(cached_jump_params)) {
+            swrite<float>(cached_jump_params + off::jp_bhop_speed_mult, 1.5f);
+            swrite<float>(cached_jump_params + off::jp_max_bhop_speed, 999.0f);
+            swrite<float>(cached_jump_params + off::jp_min_land_time, 0.0f);
+            swrite<float>(cached_jump_params + off::jp_bunny_jump_max, 999.0f);
+        }
     }
-    
-    // NoRecoil через патч _recoilMult
-    static void norecoil_patch() {
+
+    // NoRecoil через _recoilMult
+    static void norecoil() {
         if (!g_norecoil) return;
-        
-        uintptr_t controls = sread<uintptr_t>(g_base + 0x0);
-        if (!valid(controls)) return;
-        
-        uintptr_t player = sread<uintptr_t>(controls + 0x28);
-        if (!valid(player)) return;
-        
-        // PlayerController._weaponryController (offset 0x98)
-        uintptr_t weaponry = sread<uintptr_t>(player + 0x98);
-        if (!valid(weaponry)) return;
-        
-        // WeaponryController._currentWeapon (offset 0x90)
-        uintptr_t gun = sread<uintptr_t>(weaponry + 0x90);
-        if (!valid(gun)) return;
-        
-        swrite<float>(gun + off::gc_recoil_mult, 0.0f);
+        if (valid(cached_gun)) {
+            swrite<float>(cached_gun + off::gc_recoil_mult, 0.0f);
+        }
     }
-    
+
     static void init() {
         if (g_ready) return;
         g_base = find_base();
         g_ready = (g_base != 0);
+        if (g_ready) {
+            NSLog(@"[Hooks] Base: 0x%llx, Ready: %d", g_base, g_ready);
+        }
     }
-    
+
     static void update() {
         if (!g_ready) init();
         if (!g_ready) return;
-        
-        bunnyhop_patch();
-        norecoil_patch();
+
+        cache_chain();
+        bunnyhop();
+        norecoil();
     }
 }
 
