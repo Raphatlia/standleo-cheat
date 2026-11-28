@@ -38,12 +38,15 @@ namespace hooks {
     
     namespace off {
         // PlayerController offsets
-        constexpr uintptr_t pc_movement = 0xA8;           // MovementController
+        constexpr uintptr_t pc_movement = 0xA8;
         
-        // MovementController offsets (из find_chain_offsets.py)
-        constexpr uintptr_t mc_translation_params = 0x70;  // PlayerTranslationParameters
-        constexpr uintptr_t mc_is_to_jump = 0x19;          // IsToJump (bool)
-        constexpr uintptr_t mc_is_to_fire = 0x22;          // IsToFire (предположительно)
+        // MovementController offsets (из find_jump_by_type.py)
+        constexpr uintptr_t mc_is_to_jump = 0x19;           // IsToJump (bool)
+        constexpr uintptr_t mc_translation_params = 0x70;   // PlayerTranslationParameters*
+        
+        // PlayerTranslationParameters → JumpParameters offset
+        // Нужно найти точно, но попробуем 0x50 или 0x60
+        constexpr uintptr_t tr_jump_params = 0x50;
         
         // JumpParameters offsets (из il2cpp.h)
         constexpr uintptr_t jp_bhop_speed_mult = 0x10;
@@ -82,7 +85,7 @@ namespace hooks {
         return true;
     }
     
-    // BunnyHop через патч IsToJump в MovementController
+    // BunnyHop через патч IsToJump + JumpParameters
     static void bunnyhop_patch() {
         if (!g_bunnyhop) return;
         
@@ -98,8 +101,20 @@ namespace hooks {
         uintptr_t movement = sread<uintptr_t>(player + off::pc_movement);
         if (!valid(movement)) return;
         
-        // Патчим IsToJump напрямую в MovementController (offset 0x19)
+        // Патчим IsToJump напрямую (offset 0x19) — ЭТО РАБОТАЕТ!
         swrite<bool>(movement + off::mc_is_to_jump, true);
+        
+        // Патчим JumpParameters для ускорения (offset 0x50 — нужно проверить)
+        uintptr_t translation = sread<uintptr_t>(movement + off::mc_translation_params);
+        if (!valid(translation)) return;
+        
+        uintptr_t jump_params = sread<uintptr_t>(translation + off::tr_jump_params);
+        if (!valid(jump_params)) return;
+        
+        swrite<float>(jump_params + off::jp_bhop_speed_mult, 1.5f);
+        swrite<float>(jump_params + off::jp_max_bhop_speed, 999.0f);
+        swrite<float>(jump_params + off::jp_min_land_time, 0.0f);
+        swrite<float>(jump_params + off::jp_bunny_jump_max, 999.0f);
     }
     
     // NoRecoil через патч _recoilMult
@@ -120,7 +135,6 @@ namespace hooks {
         uintptr_t gun = sread<uintptr_t>(weaponry + 0x90);
         if (!valid(gun)) return;
         
-        // Патчим _recoilMult = 0.0f
         swrite<float>(gun + off::gc_recoil_mult, 0.0f);
     }
     
