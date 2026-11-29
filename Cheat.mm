@@ -623,7 +623,12 @@ static AntisocialGUIManager* sharedInst=nil;
                     color("ESP Color",{&g_col1,&g_col2});
                     end_category();
                 } else if(self.m_current==3){
-                    begin_category("Jump"); internal_toggle("BunnyHop",&g_bunnyhop); end_category();
+                    begin_category("Jump");
+                    internal_toggle("BunnyHop", &g_bunnyhop);
+                    if (g_bunnyhop) {
+                            slider_int("BHop Speed", &g_bhop_speed, 100, 300);
+                        }
+                    end_category();
                 } else if(self.m_current==4){
                     begin_category("Misc"); internal_toggle("Offscreen",&g_offscreen); internal_toggle("Fast Drop",&g_fast_drop); end_category();
                 } else {
