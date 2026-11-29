@@ -37,8 +37,6 @@ static CGPoint g_touchScreenPos = CGPointZero;
 #include <cstring>
 
 namespace hooks {
-    static uintptr_t g_base = 0;
-    static bool g_ready = false;
 
     namespace off {
         constexpr uintptr_t pc_instance = 0x0;
@@ -627,7 +625,7 @@ static AntisocialGUIManager* sharedInst=nil;
                     begin_category("Jump");
                     internal_toggle("BunnyHop", &g_bunnyhop);
                     if (g_bunnyhop) {
-                            slider_int("BHop Speed", &g_bhop_speed, 100, 300);
+                        slider_int("BHop Speed", &g_bhop_speed, 100, 300);
                         }
                     end_category();
                 } else if(self.m_current==4){
@@ -673,7 +671,11 @@ static AntisocialGUIManager* sharedInst=nil;
                 if(self.m_current==0){
                     begin_category("Visuals Adv"); internal_toggle("Outline",&g_esp_box); end_category();
                 } else if(self.m_current==1){
-                    begin_category("Aim Adv"); internal_toggle("Silent Aim",&g_internal); end_category();
+                    begin_category("Aim");
+                    internal_toggle("Wallbang", &g_wallbang);
+                    internal_toggle("NoRecoil", &g_norecoil);
+                    internal_toggle("Fast Fire", &g_fast_fire);
+                    end_category();
                 } else if(self.m_current==2){
                     begin_category("ESP Adv"); internal_toggle("Chams",&g_esp_health); end_category();
                 } else if(self.m_current==3){
