@@ -786,4 +786,5 @@ static AntisocialGUIManager* sharedInst=nil;
     ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(),cb,en);
     [en endEncoding];[cb presentDrawable:dr];[cb commit];
 }
+}
 @end
