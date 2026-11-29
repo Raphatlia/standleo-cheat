@@ -66,12 +66,9 @@ namespace hooks {
     static uint32_t o_gc_recoil = 0, o_gc_acc = 0, o_gc_int = 0;
     static uint32_t o_pi_jump = 0, o_pi_fire = 0;   // внутри PlayerInputs (хардкод-fallback)
 
+    // PlayerInputs struct offsets (стабильны, fallback)
     uintptr_t ptr_on_filter = 0, ptr_get_inst = 0, ptr_shells_inst = 0;
     uintptr_t c_player=0,c_move=0,c_trans=0,c_jump=0,c_gun=0;
-
-    // PlayerInputs struct offsets (стабильны, fallback)
-    static const uint32_t PI_IS_TO_JUMP = 0x23;
-    static const uint32_t PI_IS_TO_FIRE = 0x22;
 
     static uintptr_t find_base() {
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -162,7 +159,7 @@ namespace hooks {
     }
 
     // ===== кэш цепочки (раз в 0.5с) =====
-    static uintptr_t c_player=0,c_move=0,c_trans=0,c_jump=0,c_gun=0;
+    uintptr_t c_player=0,c_move=0,c_trans=0,c_jump=0,c_gun=0;
     static double c_t=0;
     static uintptr_t get_inst(){ if(!ptr_get_inst)return 0; return ((uintptr_t(*)())ptr_get_inst)(); }
     static uintptr_t shells_inst(){ if(!ptr_shells_inst)return 0; return ((uintptr_t(*)())ptr_shells_inst)(); }
