@@ -1,4 +1,4 @@
-#import <UIKit/UIKit.h>
+В#import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include "imgui.h"
@@ -65,8 +65,8 @@ namespace hooks {
     static uint32_t o_pi_jump = 0, o_pi_fire = 0;   // внутри PlayerInputs (хардкод-fallback)
 
     // PlayerInputs struct offsets (стабильны, fallback)
-    static constexpr uint32_t PI_IS_TO_JUMP = 0x23;
-    static constexpr uint32_t PI_IS_TO_FIRE = 0x22;
+    static uintptr_t ptr_on_filter = 0, ptr_get_inst = 0, ptr_shells_inst = 0;
+    static uintptr_t c_player=0, c_move=0, c_trans=0, c_jump=0, c_gun=0;
 
     static uintptr_t find_base() {
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
