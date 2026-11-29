@@ -65,8 +65,8 @@ namespace hooks {
     static uint32_t o_pi_jump = 0, o_pi_fire = 0;   // внутри PlayerInputs (хардкод-fallback)
 
     // PlayerInputs struct offsets (стабильны, fallback)
-    uintptr_t ptr_on_filter = 0, ptr_get_inst = 0, ptr_shells_inst = 0;
-    uintptr_t c_player=0,c_move=0,c_trans=0,c_jump=0,c_gun=0;
+    static constexpr uint32_t PI_IS_TO_JUMP = 0x23;
+    static constexpr uint32_t PI_IS_TO_FIRE = 0x22;
 
     static uintptr_t find_base() {
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -732,7 +732,7 @@ static AntisocialGUIManager* sharedInst=nil;
                     begin_category("Strafe"); internal_toggle("Auto Strafe",&g_auto_strafe); end_category();
                 } else if(self.m_current==4){
                     begin_category("Debug");
-                    ImGui::TextColored(g_ready?ImVec4(0,1,0,1):ImVec4(1,0,0,1), "Ready: %d  Base: 0x%lx", g_ready, (unsigned long)g_base);
+                    ImGui::TextColored(hooks::g_ready?ImVec4(0,1,0,1):ImVec4(1,0,0,1), "Ready: %d  Base: 0x%lx", hooks::g_ready, (unsigned long)hooks::g_base);
                     ImGui::Text("OnFilter: 0x%lx %s", (unsigned long)hooks::ptr_on_filter, hooks::ptr_on_filter?"OK":"FAIL");
                     ImGui::Text("get_Instance: 0x%lx %s", (unsigned long)hooks::ptr_get_inst, hooks::ptr_get_inst?"OK":"FAIL");
                     ImGui::Text("Shells: 0x%lx %s", (unsigned long)hooks::ptr_shells_inst, hooks::ptr_shells_inst?"OK":"FAIL");
