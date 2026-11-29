@@ -26,6 +26,8 @@ static int  g_slider2 = 0;
 static int  g_esp_dist = 150;
 static ImVec4 g_col1 = ImVec4(1,0,0,1), g_col2 = ImVec4(0,1,0,1);
 static int g_bhop_speed = 150;
+static uintptr_t g_base = 0;
+static bool g_ready = false;
 
 static CGPoint g_touchScreenPos = CGPointZero;
 
