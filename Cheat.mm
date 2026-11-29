@@ -14,6 +14,8 @@
 #include <unordered_map>
 #include <mach-o/dyld.h>
 #include <cstring>
+#include <libkern/OSCacheControl.h>
+#include <dlfcn.h>
 
 // ===== Состояния =====
 static bool g_bunnyhop = false, g_norecoil = false, g_wallbang = false;
