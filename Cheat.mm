@@ -24,6 +24,7 @@ static int  g_slider = 0;
 static int  g_slider2 = 0;
 static int  g_esp_dist = 150;
 static ImVec4 g_col1 = ImVec4(1,0,0,1), g_col2 = ImVec4(0,1,0,1);
+static int g_bhop_speed = 150; // 150 = 1.5x множитель
 
 static CGPoint g_touchScreenPos = CGPointZero;
 
@@ -31,6 +32,7 @@ static CGPoint g_touchScreenPos = CGPointZero;
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <libkern/OSCacheControl.h>
+#include <dlfcn.h>
 #include <cstring>
 
 namespace hooks {
@@ -38,33 +40,18 @@ namespace hooks {
     static bool g_ready = false;
 
     namespace off {
-        // PlayerControls static Instance field
         constexpr uintptr_t pc_instance = 0x0;
         constexpr uintptr_t pc_player_controller = 0x28;
-
-        // PlayerController offsets
         constexpr uintptr_t player_movement = 0xA8;
-        constexpr uintptr_t player_weaponry = 0x98;
-        constexpr uintptr_t player_aim_controller = 0x90;
-
-        // MovementController offsets
         constexpr uintptr_t mc_is_to_jump = 0x19;
         constexpr uintptr_t mc_translation_params = 0x70;
-
-        // PlayerTranslationParameters -> JumpParameters (ПОДТВЕРЖДЁН!)
         constexpr uintptr_t tp_jump_params = 0x38;
-
-        // JumpParameters поля
         constexpr uintptr_t jp_bhop_speed_mult = 0x10;
         constexpr uintptr_t jp_max_bhop_speed = 0x18;
         constexpr uintptr_t jp_min_land_time = 0x1C;
         constexpr uintptr_t jp_bunny_jump_max = 0x2C;
-
-        // GunController._recoilMult
-        constexpr uintptr_t gc_recoil_mult = 0x1A0;
-
-        // WeaponryController -> GunController
-        constexpr uintptr_t wc_current_weapon = 0x90;
+        constexpr uintptr_t sm_current_gun = 0x20;   // ShellsManager.currentGun
+        constexpr uintptr_t gun_recoil_mult = 0x1A0;
     }
 
     static uintptr_t find_base() {
@@ -76,88 +63,68 @@ namespace hooks {
         return 0;
     }
 
-    static bool valid(uintptr_t p) {
-        return p > 0x100000000ull && p < 0x7fffffffffull;
+    static bool valid(uintptr_t p) { return p > 0x100000000ull && p < 0x7fffffffffull; }
+
+    template<typename T> static T sread(uintptr_t a) { return valid(a) ? *(T*)a : T(0); }
+    template<typename T> static bool swrite(uintptr_t a, T v) {
+        if (!valid(a)) return false; *(T*)a = v; return true;
     }
 
-    template<typename T>
-    static T sread(uintptr_t a) {
-        return valid(a) ? *(T*)a : T(0);
+    // il2cpp API (резолв по имени, без RVA)
+    typedef void* (*ClassFromName_t)(void*, const char*, const char*);
+    typedef void* (*GetStaticData_t)(void*);
+    static ClassFromName_t il2cpp_class_from_name = nullptr;
+    static GetStaticData_t il2cpp_class_get_static_field_data = nullptr;
+    static uintptr_t shells_static = 0;
+
+    static void init_il2cpp() {
+        void* h = dlopen("UnityFramework", RTLD_NOW);
+        if (!h) return;
+        il2cpp_class_from_name = (ClassFromName_t)dlsym(h, "il2cpp_class_from_name");
+        il2cpp_class_get_static_field_data = (GetStaticData_t)dlsym(h, "il2cpp_class_get_static_field_data");
+        if (!il2cpp_class_from_name || !il2cpp_class_get_static_field_data) return;
+        void* klass = il2cpp_class_from_name(nullptr, "Axlebolt.Standoff.Player", "ShellsManager");
+        if (!klass) klass = il2cpp_class_from_name(nullptr, "Axlebolt.Standoff", "ShellsManager");
+        if (klass) {
+            void* sd = il2cpp_class_get_static_field_data(klass);
+            shells_static = (uintptr_t)sd;
+            NSLog(@"[Hooks] ShellsManager static @ 0x%lx", (unsigned long)shells_static);
+        }
     }
 
-    template<typename T>
-    static bool swrite(uintptr_t a, T v) {
-        if (!valid(a)) return false;
-        *(T*)a = v;
-        return true;
-    }
-
-    // Кэш указателей (обновляем раз в секунду для FPS)
-    static uintptr_t cached_player = 0;
-    static uintptr_t cached_movement = 0;
-    static uintptr_t cached_translation = 0;
-    static uintptr_t cached_jump_params = 0;
-    static uintptr_t cached_gun = 0;
-    static double last_cache_time = 0;
+    // кэш (раз в секунду — бережёт FPS)
+    static uintptr_t c_movement = 0, c_jump = 0, c_gun = 0;
+    static double c_time = 0;
 
     static void cache_chain() {
         double now = ImGui::GetTime();
-        if (now - last_cache_time < 1.0) return;
-        last_cache_time = now;
-
+        if (now - c_time < 0.5) return;
+        c_time = now;
         uintptr_t controls = sread<uintptr_t>(g_base + off::pc_instance);
-        if (!valid(controls)) {
-            cached_player = cached_movement = cached_translation = cached_jump_params = cached_gun = 0;
-            return;
-        }
-
-        cached_player = sread<uintptr_t>(controls + off::pc_player_controller);
-        if (!valid(cached_player)) {
-            cached_movement = cached_translation = cached_jump_params = cached_gun = 0;
-            return;
-        }
-
-        cached_movement = sread<uintptr_t>(cached_player + off::player_movement);
-        if (!valid(cached_movement)) {
-            cached_translation = cached_jump_params = cached_gun = 0;
-            return;
-        }
-
-        cached_translation = sread<uintptr_t>(cached_movement + off::mc_translation_params);
-        if (!valid(cached_translation)) {
-            cached_jump_params = cached_gun = 0;
-            return;
-        }
-
-        cached_jump_params = sread<uintptr_t>(cached_translation + off::tp_jump_params);
-
-        uintptr_t weaponry = sread<uintptr_t>(cached_player + off::player_weaponry);
-        cached_gun = valid(weaponry) ? sread<uintptr_t>(weaponry + off::wc_current_weapon) : 0;
+        uintptr_t player = valid(controls) ? sread<uintptr_t>(controls + off::pc_player_controller) : 0;
+        c_movement = valid(player) ? sread<uintptr_t>(player + off::player_movement) : 0;
+        uintptr_t translation = valid(c_movement) ? sread<uintptr_t>(c_movement + off::mc_translation_params) : 0;
+        c_jump = valid(translation) ? sread<uintptr_t>(translation + off::tp_jump_params) : 0;
+        // gun через ShellsManager.currentGun (прямой доступ)
+        uintptr_t shells = valid(shells_static) ? sread<uintptr_t>(shells_static) : 0;
+        c_gun = valid(shells) ? sread<uintptr_t>(shells + off::sm_current_gun) : 0;
     }
 
-    // BunnyHop через IsToJump + JumpParameters
     static void bunnyhop() {
         if (!g_bunnyhop) return;
-        if (!valid(cached_movement)) return;
-
-        // Форсим прыжок
-        swrite<bool>(cached_movement + off::mc_is_to_jump, true);
-
-        // Патчим параметры для ускорения
-        if (valid(cached_jump_params)) {
-            swrite<float>(cached_jump_params + off::jp_bhop_speed_mult, 1.5f);
-            swrite<float>(cached_jump_params + off::jp_max_bhop_speed, 999.0f);
-            swrite<float>(cached_jump_params + off::jp_min_land_time, 0.0f);
-            swrite<float>(cached_jump_params + off::jp_bunny_jump_max, 999.0f);
+        if (valid(c_movement)) swrite<bool>(c_movement + off::mc_is_to_jump, true);
+        if (valid(c_jump)) {
+            float mult = (float)g_bhop_speed / 100.0f;
+            swrite<float>(c_jump + off::jp_bhop_speed_mult, mult);
+            swrite<float>(c_jump + off::jp_max_bhop_speed, 999.0f);
+            swrite<float>(c_jump + off::jp_min_land_time, 0.0f);
+            swrite<float>(c_jump + off::jp_bunny_jump_max, 999.0f);
         }
     }
 
-    // NoRecoil через _recoilMult
     static void norecoil() {
         if (!g_norecoil) return;
-        if (valid(cached_gun)) {
-            swrite<float>(cached_gun + off::gc_recoil_mult, 0.0f);
-        }
+        if (valid(c_gun)) swrite<float>(c_gun + off::gun_recoil_mult, 0.0f);
     }
 
     static void init() {
@@ -165,20 +132,19 @@ namespace hooks {
         g_base = find_base();
         g_ready = (g_base != 0);
         if (g_ready) {
-            NSLog(@"[Hooks] Base: 0x%lx, Ready: %d", (unsigned long)g_base, g_ready);
+            init_il2cpp();
+            NSLog(@"[Hooks] Base: 0x%lx", (unsigned long)g_base);
         }
     }
 
     static void update() {
         if (!g_ready) init();
         if (!g_ready) return;
-
         cache_chain();
         bunnyhop();
         norecoil();
     }
 }
-
 // ===== Аниматор =====
 static float anim_f(ImGuiID id, float target, float dur = 0.10f) {
     static std::unordered_map<ImGuiID,float> m;
