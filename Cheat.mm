@@ -101,7 +101,7 @@ namespace hooks {
     static double last_cache_time = 0;
 
     static void cache_chain() {
-        double now = ImGui::GetIO().Time;
+        double now = ImGui::GetTime();
         if (now - last_cache_time < 1.0) return;
         last_cache_time = now;
 
@@ -165,7 +165,7 @@ namespace hooks {
         g_base = find_base();
         g_ready = (g_base != 0);
         if (g_ready) {
-            NSLog(@"[Hooks] Base: 0x%llx, Ready: %d", g_base, g_ready);
+            NSLog(@"[Hooks] Base: 0x%lx, Ready: %d", (unsigned long)g_base, g_ready);
         }
     }
 
