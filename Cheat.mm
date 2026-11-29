@@ -29,45 +29,37 @@ static int g_bhop_speed = 150;
 
 static CGPoint g_touchScreenPos = CGPointZero;
 
-#pragma mark - ===== HOOKS / MEMORY =====
-#include <mach/mach.h>
-#include <mach-o/dyld.h>
-#include <libkern/OSCacheControl.h>
-#include <dlfcn.h>
-#include <cstring>
-
 namespace hooks {
     static uintptr_t g_base = 0;
     static bool g_ready = false;
-
-    // ===== il2cpp API =====
+    
     typedef void* (*ClassFromName_t)(void*, const char*, const char*);
     typedef void* (*GetMethod_t)(void*, const char*, int);
     typedef void* (*MethodPtr_t)(void*);
     typedef void* (*GetField_t)(void*, const char*);
     typedef uint32_t (*FieldOffset_t)(void*);
     typedef void* (*StaticData_t)(void*);
-    typedef uint32_t (*ClassFieldCount_t)(void*);
-    typedef void* (*ClassGetFields_t)(void*, uint32_t*);
-
+    
     static ClassFromName_t _cf;
     static GetMethod_t _gm;
     static MethodPtr_t _mp;
     static GetField_t _gf;
     static FieldOffset_t _fo;
     static StaticData_t _sd;
-
-    // авто-резолв offsets (0 = не нашлось)
+    
     static uint32_t o_pc_player = 0, o_pc_move = 0, o_pc_weap = 0;
     static uint32_t o_mc_trans = 0, o_mc_jump = 0;
     static uint32_t o_tp_jump = 0;
     static uint32_t o_gc_recoil = 0, o_gc_acc = 0, o_gc_int = 0;
-    static uint32_t o_pi_jump = 0, o_pi_fire = 0;   // внутри PlayerInputs (хардкод-fallback)
-
-    // PlayerInputs struct offsets (стабильны, fallback)
+    static uint32_t o_pi_jump = 0, o_pi_fire = 0;
+    
+    static const uint32_t PI_IS_TO_JUMP = 0x23;
+    static const uint32_t PI_IS_TO_FIRE = 0x22;
+    
     static uintptr_t ptr_on_filter = 0, ptr_get_inst = 0, ptr_shells_inst = 0;
     static uintptr_t c_player=0, c_move=0, c_trans=0, c_jump=0, c_gun=0;
-
+    static Filter_t orig_filter = nullptr;
+    
     static uintptr_t find_base() {
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
             const char* n = _dyld_get_image_name(i);
@@ -76,11 +68,13 @@ namespace hooks {
         }
         return 0;
     }
-    static bool valid(uintptr_t p){ return p > 0x100000000ull && p < 0x7fffffffffull; }
-    template<typename T> static T rd(uintptr_t a){ return valid(a)?*(T*)a:T(0); }
-    template<typename T> static bool wr(uintptr_t a,T v){ if(!valid(a))return false; *(T*)a=v; return true; }
-
-    static bool inline_hook(uintptr_t target, uintptr_t hook, uintptr_t* orig){
+    
+    static bool valid(uintptr_t p) { return p > 0x100000000ull && p < 0x7fffffffffull; }
+    
+    template<typename T> static T rd(uintptr_t a) { return valid(a)?*(T*)a:T(0); }
+    template<typename T> static bool wr(uintptr_t a, T v) { if(!valid(a)) return false; *(T*)a=v; return true; }
+    
+    static bool inline_hook(uintptr_t target, uintptr_t hook, uintptr_t* orig) {
         if(!valid(target)) return false;
         vm_size_t ps=4096; uintptr_t pg=target&~(ps-1);
         if(vm_protect(mach_task_self(),pg,ps,false,VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE)!=KERN_SUCCESS) return false;
@@ -94,29 +88,23 @@ namespace hooks {
         sys_icache_invalidate((void*)target,16); sys_icache_invalidate((void*)tr,32);
         return true;
     }
-
-    // резолв поля -> offset
-    static uint32_t resolve_field(const char* ns, const char* cls, const char* fld){
+    
+    static uint32_t resolve_field(const char* ns, const char* cls, const char* fld) {
         if(!_cf||!_gf||!_fo) return 0;
-        void* k=_cf(nullptr,ns,cls);
-        if(!k) return 0;
-        void* f=_gf(k,fld);
-        if(!f) return 0;
+        void* k=_cf(nullptr,ns,cls); if(!k) return 0;
+        void* f=_gf(k,fld); if(!f) return 0;
         return _fo(f);
     }
-    // резолв метода -> pointer
-    static uintptr_t resolve_method(const char* ns, const char* cls, const char* m, int args){
+    
+    static uintptr_t resolve_method(const char* ns, const char* cls, const char* m, int args) {
         if(!_cf||!_gm||!_mp) return 0;
-        void* k=_cf(nullptr,ns,cls);
-        if(!k) return 0;
-        void* mm=_gm(k,m,args);
-        if(!mm) return 0;
+        void* k=_cf(nullptr,ns,cls); if(!k) return 0;
+        void* mm=_gm(k,m,args); if(!mm) return 0;
         return (uintptr_t)_mp(mm);
     }
-
-    static void init_il2cpp(){
-        void* h=dlopen("UnityFramework",RTLD_NOW);
-        if(!h) return;
+    
+    static void init_il2cpp() {
+        void* h=dlopen("UnityFramework",RTLD_NOW); if(!h) return;
         _cf=(ClassFromName_t)dlsym(h,"il2cpp_class_from_name");
         _gm=(GetMethod_t)dlsym(h,"il2cpp_class_get_method_from_name");
         _mp=(MethodPtr_t)dlsym(h,"il2cpp_method_get_pointer");
@@ -124,64 +112,62 @@ namespace hooks {
         _fo=(FieldOffset_t)dlsym(h,"il2cpp_field_get_offset");
         _sd=(StaticData_t)dlsym(h,"il2cpp_class_get_static_field_data");
         if(!_cf||!_gm||!_mp) return;
-
+        
         const char* NP="Axlebolt.Standoff.Player";
-        // offsets цепочки
         o_pc_player=resolve_field(NP,"PlayerControls","_playerController");
-        o_pc_move  =resolve_field(NP,"PlayerController","_movementController");
-        o_pc_weap  =resolve_field(NP,"PlayerController","_weaponryController");
-        o_mc_trans =resolve_field(NP,"MovementController","translationParameters");
-        o_mc_jump  =resolve_field(NP,"MovementController","IsToJump");
-        o_tp_jump  =resolve_field(NP,"PlayerTranslationParameters","jumpParameters");
+        o_pc_move=resolve_field(NP,"PlayerController","_movementController");
+        o_pc_weap=resolve_field(NP,"PlayerController","_weaponryController");
+        o_mc_trans=resolve_field(NP,"MovementController","translationParameters");
+        o_mc_jump=resolve_field(NP,"MovementController","IsToJump");
+        o_tp_jump=resolve_field(NP,"PlayerTranslationParameters","jumpParameters");
         o_gc_recoil=resolve_field(NP,"GunController","_recoilMult");
-        o_gc_acc   =resolve_field(NP,"GunController","_accuracyMult");
-        o_gc_int   =resolve_field(NP,"GunController","_fireInterval");
-        // методы
-        ptr_on_filter   =resolve_method(NP,"PlayerController","OnFilterInput",1);
-        ptr_get_inst    =resolve_method(NP,"PlayerControls","get_Instance",0);
-        ptr_shells_inst =resolve_method(NP,"ShellsManager","get_Instance",0);
+        o_gc_acc=resolve_field(NP,"GunController","_accuracyMult");
+        o_gc_int=resolve_field(NP,"GunController","_fireInterval");
+        
+        ptr_on_filter=resolve_method(NP,"PlayerController","OnFilterInput",1);
+        ptr_get_inst=resolve_method(NP,"PlayerControls","get_Instance",0);
+        ptr_shells_inst=resolve_method(NP,"ShellsManager","get_Instance",0);
     }
-
-    // ===== inline hook OnFilterInput =====
+    
     typedef void (*Filter_t)(void*, void*);
-    static Filter_t orig_filter=nullptr;
-    static void hk_filter(void* pc, void* inputs){
+    
+    static void hk_filter(void* pc, void* inputs) {
         if(orig_filter) orig_filter(pc,inputs);
-        if(inputs && valid((uintptr_t)inputs)){
+        if(inputs && valid((uintptr_t)inputs)) {
             uintptr_t i=(uintptr_t)inputs;
-            uint32_t j = o_pi_jump ? o_pi_jump : PI_IS_TO_JUMP;
-            uint32_t f = o_pi_fire ? o_pi_fire : PI_IS_TO_FIRE;
+            uint32_t j=o_pi_jump?o_pi_jump:PI_IS_TO_JUMP;
+            uint32_t f=o_pi_fire?o_pi_fire:PI_IS_TO_FIRE;
             if(g_bunnyhop) *(bool*)(i+j)=true;
             if(g_wallbang) *(bool*)(i+f)=true;
         }
     }
-
-    // ===== кэш цепочки (раз в 0.5с) =====Ф
-    static double c_t=0;
-    static uintptr_t get_inst(){ if(!ptr_get_inst)return 0; return ((uintptr_t(*)())ptr_get_inst)(); }
-    static uintptr_t shells_inst(){ if(!ptr_shells_inst)return 0; return ((uintptr_t(*)())ptr_shells_inst)(); }
-
-    static void cache(){
+    
+    static uintptr_t get_inst() { if(!ptr_get_inst) return 0; return ((uintptr_t(*)())ptr_get_inst)(); }
+    static uintptr_t shells_inst() { if(!ptr_shells_inst) return 0; return ((uintptr_t(*)())ptr_shells_inst)(); }
+    
+    static void cache() {
         double now=ImGui::GetTime(); if(now-c_t<0.5) return; c_t=now;
         uintptr_t ctl=get_inst();
-        c_player = valid(ctl)?rd<uintptr_t>(ctl+(o_pc_player?o_pc_player:0x28)):0;
-        c_move   = valid(c_player)?rd<uintptr_t>(c_player+(o_pc_move?o_pc_move:0xA8)):0;
-        c_trans  = valid(c_move)?rd<uintptr_t>(c_move+(o_mc_trans?o_mc_trans:0x70)):0;
-        c_jump   = valid(c_trans)?rd<uintptr_t>(c_trans+(o_tp_jump?o_tp_jump:0x38)):0;
+        c_player=valid(ctl)?rd<uintptr_t>(ctl+(o_pc_player?o_pc_player:0x28)):0;
+        c_move=valid(c_player)?rd<uintptr_t>(c_player+(o_pc_move?o_pc_move:0xA8)):0;
+        c_trans=valid(c_move)?rd<uintptr_t>(c_move+(o_mc_trans?o_mc_trans:0x70)):0;
+        c_jump=valid(c_trans)?rd<uintptr_t>(c_trans+(o_tp_jump?o_tp_jump:0x38)):0;
         c_gun=0;
         uintptr_t sh=shells_inst();
         if(valid(sh)) c_gun=rd<uintptr_t>(sh+0x20);
-        if(!valid(c_gun)){
+        if(!valid(c_gun)) {
             uintptr_t w=valid(c_player)?rd<uintptr_t>(c_player+(o_pc_weap?o_pc_weap:0x98)):0;
             if(valid(w)) c_gun=rd<uintptr_t>(w+0x90);
         }
     }
-
-    static void bunnyhop(){
+    
+    static double c_t=0;
+    
+    static void bunnyhop() {
         if(!g_bunnyhop) return;
         if(!valid(c_move)) return;
         wr<bool>(c_move+(o_mc_jump?o_mc_jump:0x19),true);
-        if(valid(c_jump)){
+        if(valid(c_jump)) {
             float m=(float)g_bhop_speed/100.f;
             wr<float>(c_jump+0x10,m);
             wr<float>(c_jump+0x18,999.f);
@@ -189,25 +175,28 @@ namespace hooks {
             wr<float>(c_jump+0x2C,999.f);
         }
     }
-    static void norecoil(){
+    
+    static void norecoil() {
         if(!g_norecoil||!valid(c_gun)) return;
         wr<float>(c_gun+(o_gc_recoil?o_gc_recoil:0x1A0),0.f);
         wr<float>(c_gun+(o_gc_acc?o_gc_acc:0x1A4),0.f);
     }
-    static void fastfire(){
+    
+    static void fastfire() {
         if(!g_fast_fire||!valid(c_gun)) return;
         wr<float>(c_gun+(o_gc_int?o_gc_int:0xD8),0.01f);
     }
-
-    static void init(){
+    
+    static void init() {
         if(g_ready) return;
         g_base=find_base(); g_ready=(g_base!=0);
-        if(g_ready){
+        if(g_ready) {
             init_il2cpp();
             if(ptr_on_filter) inline_hook(ptr_on_filter,(uintptr_t)hk_filter,(uintptr_t*)&orig_filter);
         }
     }
-    static void update(){
+    
+    static void update() {
         if(!g_ready) init(); if(!g_ready) return;
         cache(); bunnyhop(); norecoil(); fastfire();
     }
