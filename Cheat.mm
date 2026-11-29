@@ -32,6 +32,7 @@ static CGPoint g_touchScreenPos = CGPointZero;
 namespace hooks {
     static uintptr_t g_base = 0;
     static bool g_ready = false;
+    static double c_t = 0;
     
     typedef void* (*ClassFromName_t)(void*, const char*, const char*);
     typedef void* (*GetMethod_t)(void*, const char*, int);
@@ -39,6 +40,7 @@ namespace hooks {
     typedef void* (*GetField_t)(void*, const char*);
     typedef uint32_t (*FieldOffset_t)(void*);
     typedef void* (*StaticData_t)(void*);
+    typedef void (*Filter_t)(void*, void*);
     
     static ClassFromName_t _cf;
     static GetMethod_t _gm;
@@ -46,6 +48,7 @@ namespace hooks {
     static GetField_t _gf;
     static FieldOffset_t _fo;
     static StaticData_t _sd;
+    static Filter_t orig_filter = nullptr;
     
     static uint32_t o_pc_player = 0, o_pc_move = 0, o_pc_weap = 0;
     static uint32_t o_mc_trans = 0, o_mc_jump = 0;
@@ -58,7 +61,6 @@ namespace hooks {
     
     static uintptr_t ptr_on_filter = 0, ptr_get_inst = 0, ptr_shells_inst = 0;
     static uintptr_t c_player=0, c_move=0, c_trans=0, c_jump=0, c_gun=0;
-    static Filter_t orig_filter = nullptr;
     
     static uintptr_t find_base() {
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
@@ -70,7 +72,6 @@ namespace hooks {
     }
     
     static bool valid(uintptr_t p) { return p > 0x100000000ull && p < 0x7fffffffffull; }
-    
     template<typename T> static T rd(uintptr_t a) { return valid(a)?*(T*)a:T(0); }
     template<typename T> static bool wr(uintptr_t a, T v) { if(!valid(a)) return false; *(T*)a=v; return true; }
     
@@ -129,8 +130,6 @@ namespace hooks {
         ptr_shells_inst=resolve_method(NP,"ShellsManager","get_Instance",0);
     }
     
-    typedef void (*Filter_t)(void*, void*);
-    
     static void hk_filter(void* pc, void* inputs) {
         if(orig_filter) orig_filter(pc,inputs);
         if(inputs && valid((uintptr_t)inputs)) {
@@ -160,8 +159,6 @@ namespace hooks {
             if(valid(w)) c_gun=rd<uintptr_t>(w+0x90);
         }
     }
-    
-    static double c_t=0;
     
     static void bunnyhop() {
         if(!g_bunnyhop) return;
@@ -201,6 +198,7 @@ namespace hooks {
         cache(); bunnyhop(); norecoil(); fastfire();
     }
 }
+
 // ===== Аниматор =====
 static float anim_f(ImGuiID id, float target, float dur = 0.10f) {
     static std::unordered_map<ImGuiID,float> m;
