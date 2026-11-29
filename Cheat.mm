@@ -26,8 +26,6 @@ static int  g_slider2 = 0;
 static int  g_esp_dist = 150;
 static ImVec4 g_col1 = ImVec4(1,0,0,1), g_col2 = ImVec4(0,1,0,1);
 static int g_bhop_speed = 150;
-static uintptr_t g_base = 0;
-static bool g_ready = false;
 
 static CGPoint g_touchScreenPos = CGPointZero;
 
@@ -151,8 +149,8 @@ namespace hooks {
         if(orig_filter) orig_filter(pc,inputs);
         if(inputs && valid((uintptr_t)inputs)){
             uintptr_t i=(uintptr_t)inputs;
-            static constexpr uint32_t PI_IS_TO_JUMP = 0x23;
-            static constexpr uint32_t PI_IS_TO_FIRE = 0x22;
+            uint32_t j = o_pi_jump ? o_pi_jump : PI_IS_TO_JUMP;
+            uint32_t f = o_pi_fire ? o_pi_fire : PI_IS_TO_FIRE;
             if(g_bunnyhop) *(bool*)(i+j)=true;
             if(g_wallbang) *(bool*)(i+f)=true;
         }
