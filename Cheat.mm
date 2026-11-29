@@ -37,24 +37,81 @@ static CGPoint g_touchScreenPos = CGPointZero;
 #include <libkern/OSCacheControl.h>
 #include <dlfcn.h>
 #include <cstring>
+#include <cstdio>
 
 namespace hooks {
-
+    static uintptr_t g_base = 0;
+    static bool g_ready = false;
+    
+    // il2cpp API типы
+    typedef void* (*il2cpp_class_from_name_t)(void* image, const char* ns, const char* name);
+    typedef void* (*il2cpp_class_get_method_from_name_t)(void* klass, const char* name, int args);
+    typedef void* (*il2cpp_method_get_pointer_t)(void* method);
+    typedef void* (*il2cpp_class_get_static_field_data_t)(void* klass);
+    
+    static il2cpp_class_from_name_t _class_from_name = nullptr;
+    static il2cpp_class_get_method_from_name_t _get_method = nullptr;
+    static il2cpp_method_get_pointer_t _method_ptr = nullptr;
+    static il2cpp_class_get_static_field_data_t _get_static = nullptr;
+    
+    // Кэшированные адреса методов
+    static uintptr_t addr_get_instance = 0;      // PlayerControls.get_Instance
+    static uintptr_t addr_shells_instance = 0;   // ShellsManager.get_Instance
+    
+    // Offsets (подтверждённые из dump.cs)
     namespace off {
-        constexpr uintptr_t pc_instance = 0x0;
+        // PlayerControls → PlayerController
         constexpr uintptr_t pc_player_controller = 0x28;
-        constexpr uintptr_t player_movement = 0xA8;
-        constexpr uintptr_t mc_is_to_jump = 0x19;
+        
+        // PlayerController
+        constexpr uintptr_t pc_movement = 0xA8;
+        constexpr uintptr_t pc_weaponry = 0x98;
+        
+        // MovementController
         constexpr uintptr_t mc_translation_params = 0x70;
+        constexpr uintptr_t mc_is_to_jump = 0x19;
+        
+        // PlayerTranslationParameters → JumpParameters
         constexpr uintptr_t tp_jump_params = 0x38;
+        
+        // JumpParameters
         constexpr uintptr_t jp_bhop_speed_mult = 0x10;
         constexpr uintptr_t jp_max_bhop_speed = 0x18;
         constexpr uintptr_t jp_min_land_time = 0x1C;
         constexpr uintptr_t jp_bunny_jump_max = 0x2C;
-        constexpr uintptr_t sm_current_gun = 0x20;   // ShellsManager.currentGun
-        constexpr uintptr_t gun_recoil_mult = 0x1A0;
+        
+        // WeaponryController → GunController
+        constexpr uintptr_t wc_current_weapon = 0x90;
+        
+        // GunController
+        constexpr uintptr_t gc_recoil_mult = 0x1A0;
+        constexpr uintptr_t gc_accuracy_mult = 0x1A4;
+        constexpr uintptr_t gc_fire_interval = 0xD8;
     }
-
+    
+    // Лог в файл (не NSLog — фильтруется)
+    static FILE* log_file = nullptr;
+    
+    static void log_init() {
+        if (!log_file) {
+            const char* path = "/var/mobile/Containers/Data/Application/standleo_cheat.log";
+            log_file = fopen(path, "w");
+        }
+    }
+    
+    static void log_write(const char* fmt, ...) {
+        if (!log_file) log_init();
+        if (!log_file) return;
+        
+        va_list args;
+        va_start(args, fmt);
+        vfprintf(log_file, fmt, args);
+        va_end(args);
+        fprintf(log_file, "\n");
+        fflush(log_file);
+    }
+    
+    // Найти base UnityFramework
     static uintptr_t find_base() {
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
             const char* n = _dyld_get_image_name(i);
@@ -63,87 +120,227 @@ namespace hooks {
         }
         return 0;
     }
-
-    static bool valid(uintptr_t p) { return p > 0x100000000ull && p < 0x7fffffffffull; }
-
-    template<typename T> static T sread(uintptr_t a) { return valid(a) ? *(T*)a : T(0); }
-    template<typename T> static bool swrite(uintptr_t a, T v) {
-        if (!valid(a)) return false; *(T*)a = v; return true;
+    
+    static bool valid(uintptr_t p) {
+        return p > 0x100000000ull && p < 0x7fffffffffull;
     }
-
-    // il2cpp API (резолв по имени, без RVA)
-    typedef void* (*ClassFromName_t)(void*, const char*, const char*);
-    typedef void* (*GetStaticData_t)(void*);
-    static ClassFromName_t il2cpp_class_from_name = nullptr;
-    static GetStaticData_t il2cpp_class_get_static_field_data = nullptr;
-    static uintptr_t shells_static = 0;
-
+    
+    template<typename T>
+    static T sread(uintptr_t a) {
+        return valid(a) ? *(T*)a : T(0);
+    }
+    
+    template<typename T>
+    static bool swrite(uintptr_t a, T v) {
+        if (!valid(a)) return false;
+        *(T*)a = v;
+        return true;
+    }
+    
+    // Инициализация il2cpp API
     static void init_il2cpp() {
+        log_write("[Hooks] Initializing il2cpp API...");
+        
         void* h = dlopen("UnityFramework", RTLD_NOW);
-        if (!h) return;
-        il2cpp_class_from_name = (ClassFromName_t)dlsym(h, "il2cpp_class_from_name");
-        il2cpp_class_get_static_field_data = (GetStaticData_t)dlsym(h, "il2cpp_class_get_static_field_data");
-        if (!il2cpp_class_from_name || !il2cpp_class_get_static_field_data) return;
-        void* klass = il2cpp_class_from_name(nullptr, "Axlebolt.Standoff.Player", "ShellsManager");
-        if (!klass) klass = il2cpp_class_from_name(nullptr, "Axlebolt.Standoff", "ShellsManager");
+        if (!h) {
+            log_write("[Hooks] ERROR: dlopen failed!");
+            return;
+        }
+        
+        _class_from_name = (il2cpp_class_from_name_t)dlsym(h, "il2cpp_class_from_name");
+        _get_method = (il2cpp_class_get_method_from_name_t)dlsym(h, "il2cpp_class_get_method_from_name");
+        _method_ptr = (il2cpp_method_get_pointer_t)dlsym(h, "il2cpp_method_get_pointer");
+        _get_static = (il2cpp_class_get_static_field_data_t)dlsym(h, "il2cpp_class_get_static_field_data");
+        
+        if (!_class_from_name || !_get_method || !_method_ptr) {
+            log_write("[Hooks] ERROR: il2cpp API not found!");
+            return;
+        }
+        
+        log_write("[Hooks] il2cpp API loaded successfully");
+        
+        // Резолвим PlayerControls.get_Instance
+        void* klass = _class_from_name(nullptr, "Axlebolt.Standoff.Player", "PlayerControls");
         if (klass) {
-            void* sd = il2cpp_class_get_static_field_data(klass);
-            shells_static = (uintptr_t)sd;
-            NSLog(@"[Hooks] ShellsManager static @ 0x%lx", (unsigned long)shells_static);
+            void* m = _get_method(klass, "get_Instance", 0);
+            if (m) {
+                addr_get_instance = (uintptr_t)_method_ptr(m);
+                log_write("[Hooks] PlayerControls.get_Instance @ 0x%lx", (unsigned long)addr_get_instance);
+            } else {
+                log_write("[Hooks] ERROR: get_Instance method not found");
+            }
+        } else {
+            log_write("[Hooks] ERROR: PlayerControls class not found");
+        }
+        
+        // Резолвим ShellsManager.get_Instance (если есть)
+        klass = _class_from_name(nullptr, "Axlebolt.Standoff.Player", "ShellsManager");
+        if (klass) {
+            void* m = _get_method(klass, "get_Instance", 0);
+            if (m) {
+                addr_shells_instance = (uintptr_t)_method_ptr(m);
+                log_write("[Hooks] ShellsManager.get_Instance @ 0x%lx", (unsigned long)addr_shells_instance);
+            }
         }
     }
-
-    // кэш (раз в секунду — бережёт FPS)
-    static uintptr_t c_movement = 0, c_jump = 0, c_gun = 0;
+    
+    // Получить PlayerControls.Instance через il2cpp API
+    static uintptr_t get_player_controls() {
+        if (!addr_get_instance) return 0;
+        typedef uintptr_t (*GetInstance_t)();
+        return ((GetInstance_t)addr_get_instance)();
+    }
+    
+    // Получить ShellsManager.Instance через il2cpp API
+    static uintptr_t get_shells_manager() {
+        if (!addr_shells_instance) return 0;
+        typedef uintptr_t (*GetInstance_t)();
+        return ((GetInstance_t)addr_shells_instance)();
+    }
+    
+    // Кэш указателей (обновляем раз в 0.5 сек для FPS)
+    static uintptr_t c_player = 0, c_movement = 0, c_translation = 0, c_jump = 0, c_gun = 0;
     static double c_time = 0;
-
+    
     static void cache_chain() {
         double now = ImGui::GetTime();
         if (now - c_time < 0.5) return;
         c_time = now;
-        uintptr_t controls = sread<uintptr_t>(g_base + off::pc_instance);
-        uintptr_t player = valid(controls) ? sread<uintptr_t>(controls + off::pc_player_controller) : 0;
-        c_movement = valid(player) ? sread<uintptr_t>(player + off::player_movement) : 0;
-        uintptr_t translation = valid(c_movement) ? sread<uintptr_t>(c_movement + off::mc_translation_params) : 0;
-        c_jump = valid(translation) ? sread<uintptr_t>(translation + off::tp_jump_params) : 0;
-        // gun через ShellsManager.currentGun (прямой доступ)
-        uintptr_t shells = valid(shells_static) ? sread<uintptr_t>(shells_static) : 0;
-        c_gun = valid(shells) ? sread<uintptr_t>(shells + off::sm_current_gun) : 0;
+        
+        // Получаем PlayerControls.Instance через il2cpp API
+        uintptr_t controls = get_player_controls();
+        if (!valid(controls)) {
+            log_write("[Cache] ERROR: PlayerControls.Instance invalid: 0x%lx", (unsigned long)controls);
+            c_player = c_movement = c_translation = c_jump = c_gun = 0;
+            return;
+        }
+        
+        // PlayerControls._playerController (offset 0x28)
+        c_player = sread<uintptr_t>(controls + off::pc_player_controller);
+        if (!valid(c_player)) {
+            log_write("[Cache] ERROR: PlayerController invalid: 0x%lx", (unsigned long)c_player);
+            c_movement = c_translation = c_jump = c_gun = 0;
+            return;
+        }
+        
+        // PlayerController._movementController (offset 0xA8)
+        c_movement = sread<uintptr_t>(c_player + off::pc_movement);
+        if (!valid(c_movement)) {
+            log_write("[Cache] ERROR: MovementController invalid: 0x%lx", (unsigned long)c_movement);
+            c_translation = c_jump = c_gun = 0;
+            return;
+        }
+        
+        // MovementController.translationParameters (offset 0x70)
+        c_translation = sread<uintptr_t>(c_movement + off::mc_translation_params);
+        if (!valid(c_translation)) {
+            log_write("[Cache] ERROR: TranslationParameters invalid: 0x%lx", (unsigned long)c_translation);
+            c_jump = c_gun = 0;
+            return;
+        }
+        
+        // PlayerTranslationParameters.jumpParameters (offset 0x38)
+        c_jump = sread<uintptr_t>(c_translation + off::tp_jump_params);
+        if (!valid(c_jump)) {
+            log_write("[Cache] WARNING: JumpParameters invalid: 0x%lx", (unsigned long)c_jump);
+        } else {
+            log_write("[Cache] OK: JumpParameters @ 0x%lx", (unsigned long)c_jump);
+        }
+        
+        // GunController через ShellsManager или WeaponryController
+        uintptr_t shells = get_shells_manager();
+        if (valid(shells)) {
+            // ShellsManager.currentGun (offset нужно подтвердить)
+            c_gun = sread<uintptr_t>(shells + 0x20);
+            if (valid(c_gun)) {
+                log_write("[Cache] OK: Gun via ShellsManager @ 0x%lx", (unsigned long)c_gun);
+            }
+        }
+        
+        // Fallback: через WeaponryController
+        if (!valid(c_gun)) {
+            uintptr_t weaponry = sread<uintptr_t>(c_player + off::pc_weaponry);
+            if (valid(weaponry)) {
+                uintptr_t weapon = sread<uintptr_t>(weaponry + off::wc_current_weapon);
+                c_gun = valid(weapon) ? weapon : 0;
+                if (valid(c_gun)) {
+                    log_write("[Cache] OK: Gun via WeaponryController @ 0x%lx", (unsigned long)c_gun);
+                }
+            }
+        }
+        
+        if (!valid(c_gun)) {
+            log_write("[Cache] WARNING: GunController not found");
+        }
     }
-
+    
+    // BunnyHop через IsToJump + JumpParameters
     static void bunnyhop() {
         if (!g_bunnyhop) return;
-        if (valid(c_movement)) swrite<bool>(c_movement + off::mc_is_to_jump, true);
+        if (!valid(c_movement)) {
+            log_write("[BHop] ERROR: MovementController invalid");
+            return;
+        }
+        
+        // Форсим прыжок
+        swrite<bool>(c_movement + off::mc_is_to_jump, true);
+        
+        // Патчим параметры для ускорения
         if (valid(c_jump)) {
             float mult = (float)g_bhop_speed / 100.0f;
             swrite<float>(c_jump + off::jp_bhop_speed_mult, mult);
             swrite<float>(c_jump + off::jp_max_bhop_speed, 999.0f);
             swrite<float>(c_jump + off::jp_min_land_time, 0.0f);
             swrite<float>(c_jump + off::jp_bunny_jump_max, 999.0f);
+            log_write("[BHop] Applied: mult=%.2f", mult);
+        } else {
+            log_write("[BHop] WARNING: JumpParameters invalid, only IsToJump patched");
         }
     }
-
+    
+    // NoRecoil через _recoilMult
     static void norecoil() {
         if (!g_norecoil) return;
-        if (valid(c_gun)) swrite<float>(c_gun + off::gun_recoil_mult, 0.0f);
+        if (!valid(c_gun)) {
+            log_write("[NoRecoil] ERROR: GunController invalid: 0x%lx", (unsigned long)c_gun);
+            return;
+        }
+        
+        swrite<float>(c_gun + off::gc_recoil_mult, 0.0f);
+        swrite<float>(c_gun + off::gc_accuracy_mult, 0.0f);
+        log_write("[NoRecoil] Applied to gun 0x%lx", (unsigned long)c_gun);
     }
-
+    
+    // Fast Fire через _fireInterval
+    static void fast_fire() {
+        if (!g_fast_fire) return;
+        if (!valid(c_gun)) return;
+        
+        swrite<float>(c_gun + off::gc_fire_interval, 0.01f);
+        log_write("[FastFire] Applied to gun 0x%lx", (unsigned long)c_gun);
+    }
+    
     static void init() {
         if (g_ready) return;
         g_base = find_base();
         g_ready = (g_base != 0);
+        
         if (g_ready) {
+            log_write("[Hooks] Base: 0x%lx", (unsigned long)g_base);
             init_il2cpp();
-            NSLog(@"[Hooks] Base: 0x%lx", (unsigned long)g_base);
+        } else {
+            log_write("[Hooks] ERROR: UnityFramework base not found");
         }
     }
-
+    
     static void update() {
         if (!g_ready) init();
         if (!g_ready) return;
+        
         cache_chain();
         bunnyhop();
         norecoil();
+        fast_fire();
     }
 }
 // ===== Аниматор =====
