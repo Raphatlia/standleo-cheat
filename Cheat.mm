@@ -151,15 +151,14 @@ namespace hooks {
         if(orig_filter) orig_filter(pc,inputs);
         if(inputs && valid((uintptr_t)inputs)){
             uintptr_t i=(uintptr_t)inputs;
-            uint32_t j=o_pi_jump?o_pi_jump:PI_IS_TO_JUMP;
-            uint32_t f=o_pi_fire?o_pi_fire:PI_IS_TO_FIRE;
+            static constexpr uint32_t PI_IS_TO_JUMP = 0x23;
+            static constexpr uint32_t PI_IS_TO_FIRE = 0x22;
             if(g_bunnyhop) *(bool*)(i+j)=true;
             if(g_wallbang) *(bool*)(i+f)=true;
         }
     }
 
-    // ===== кэш цепочки (раз в 0.5с) =====
-    uintptr_t c_player=0,c_move=0,c_trans=0,c_jump=0,c_gun=0;
+    // ===== кэш цепочки (раз в 0.5с) =====Ф
     static double c_t=0;
     static uintptr_t get_inst(){ if(!ptr_get_inst)return 0; return ((uintptr_t(*)())ptr_get_inst)(); }
     static uintptr_t shells_inst(){ if(!ptr_shells_inst)return 0; return ((uintptr_t(*)())ptr_shells_inst)(); }
@@ -749,9 +748,7 @@ static AntisocialGUIManager* sharedInst=nil;
                     ImGui::TextColored(hooks::c_gun?ImVec4(0,1,0,1):ImVec4(1,0,0,1), "NoRecoil target: %s", hooks::c_gun?"FOUND":"NULL");
                     ImGui::Text("Speed mult: %.2fx", (float)g_bhop_speed/100.f);
                     end_category();
-                    begin_category("Info"); ImGui::TextColored(ImVec4(0.5f,0.5f,0.58f,1),"Empty"); end_category()
-                }
-            } else {
+                } else {
                 if(self.m_current==0){
                     begin_category("Visuals Adv"); internal_toggle("Outline",&g_esp_box); end_category();
                 } else if(self.m_current==1){
