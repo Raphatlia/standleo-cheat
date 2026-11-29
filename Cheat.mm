@@ -570,6 +570,7 @@ static AntisocialGUIManager* sharedInst=nil;
     ImGui_ImplMetal_NewFrame(rp); ImGui::NewFrame();
 
     hooks::update();
+    }
 
     const float W=620,H=370,left=140,top=40;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
