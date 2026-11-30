@@ -1,4 +1,4 @@
-#import <UIKit/UIKit.h>
+ #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include "imgui.h"
@@ -774,6 +774,5 @@ static AntisocialGUIManager* sharedInst=nil;
     id<MTLRenderCommandEncoder> en=[cb renderCommandEncoderWithDescriptor:rp];
     ImGui_ImplMetal_RenderDrawData(ImGui::GetDrawData(),cb,en);
     [en endEncoding];[cb presentDrawable:dr];[cb commit];
-}
 }
 @end
