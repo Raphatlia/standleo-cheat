@@ -711,19 +711,19 @@ static AntisocialGUIManager* sharedInst=nil;
                 } else if(self.m_current==4){
                     begin_category("Debug");
                     ImGui::TextColored(hooks::g_ready?ImVec4(0,1,0,1):ImVec4(1,0,0,1), "Ready: %d  Base: 0x%lx", hooks::g_ready, (unsigned long)hooks::g_base);
-                    ImGui::Text("OnFilter: 0x%lx %s", (unsigned long)hooks::ptr_on_filter, hooks::ptr_on_filter?"OK":"FAIL");
+                    ImGui::Text("SetInputs: 0x%lx %s", (unsigned long)hooks::ptr_set_inputs, hooks::ptr_set_inputs?"OK":"FAIL");
                     ImGui::Text("get_Instance: 0x%lx %s", (unsigned long)hooks::ptr_get_inst, hooks::ptr_get_inst?"OK":"FAIL");
-                    ImGui::Text("Shells: 0x%lx %s", (unsigned long)hooks::ptr_shells_inst, hooks::ptr_shells_inst?"OK":"FAIL");
+                    ImGui::Text("get_Weapon: 0x%lx %s", (unsigned long)hooks::ptr_get_weapon, hooks::ptr_get_weapon?"OK":"FAIL");
                     ImGui::Separator();
                     ImGui::Text("Player: 0x%lx", (unsigned long)hooks::c_player);
-                    ImGui::Text("Move:   0x%lx", (unsigned long)hooks::c_move);
-                    ImGui::Text("Jump:   0x%lx", (unsigned long)hooks::c_jump);
-                    ImGui::Text("Gun:    0x%lx", (unsigned long)hooks::c_gun);
+                    ImGui::Text("Weaponry: 0x%lx", (unsigned long)hooks::c_weap);
+                    ImGui::Text("Gun: 0x%lx", (unsigned long)hooks::c_gun);
                     ImGui::Separator();
-                    ImGui::TextColored(hooks::ptr_on_filter?ImVec4(0,1,0,1):ImVec4(1,0,0,1), "BHop hook: %s", hooks::ptr_on_filter?"ACTIVE":"DEAD");
+                    ImGui::TextColored(hooks::ptr_set_inputs?ImVec4(0,1,0,1):ImVec4(1,0,0,1), "SetInputs hook: %s", hooks::ptr_set_inputs?"ACTIVE":"DEAD");
                     ImGui::TextColored(hooks::c_gun?ImVec4(0,1,0,1):ImVec4(1,0,0,1), "NoRecoil target: %s", hooks::c_gun?"FOUND":"NULL");
                     ImGui::Text("Speed mult: %.2fx", (float)g_bhop_speed/100.f);
                     end_category();
+                }
                 } else {
                 if(self.m_current==0){
                     begin_category("Visuals Adv"); internal_toggle("Outline",&g_esp_box); end_category();
