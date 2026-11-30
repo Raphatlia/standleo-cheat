@@ -107,30 +107,30 @@ namespace hooks {
     }
     
     static void init_il2cpp() {
-        void* h=dlopen("UnityFramework",RTLD_NOW); if(!h) return;
-        _cf=(ClassFromName_t)dlsym(h,"il2cpp_class_from_name");
-        _gm=(GetMethod_t)dlsym(h,"il2cpp_class_get_method_from_name");
-        _mp=(MethodPtr_t)dlsym(h,"il2cpp_method_get_pointer");
-        _gf=(GetField_t)dlsym(h,"il2cpp_class_get_field_from_name");
-        _fo=(FieldOffset_t)dlsym(h,"il2cpp_field_get_offset");
-        _sd=(StaticData_t)dlsym(h,"il2cpp_class_get_static_field_data");
-        if(!_cf||!_gm||!_mp) return;
-        
-        const char* NP="Axlebolt.Standoff.Player";
-        o_pc_player=resolve_field(NP,"PlayerControls","_playerController");
-        o_pc_move=resolve_field(NP,"PlayerController","_movementController");
-        o_pc_weap=resolve_field(NP,"PlayerController","_weaponryController");
-        o_mc_trans=resolve_field(NP,"MovementController","translationParameters");
-        o_mc_jump=resolve_field(NP,"MovementController","IsToJump");
-        o_tp_jump=resolve_field(NP,"PlayerTranslationParameters","jumpParameters");
-        o_gc_recoil=resolve_field(NP,"GunController","_recoilMult");
-        o_gc_acc=resolve_field(NP,"GunController","_accuracyMult");
-        o_gc_int=resolve_field(NP,"GunController","_fireInterval");
-        
-        ptr_on_filter=resolve_method(NP,"PlayerController","OnFilterInput",1);
-        ptr_get_inst=resolve_method(NP,"PlayerControls","get_Instance",0);
-        ptr_shells_inst=resolve_method(NP,"ShellsManager","get_Instance",0);
-    }
+    void* h=dlopen("UnityFramework",RTLD_NOW); if(!h) return;
+    _cf=(ClassFromName_t)dlsym(h,"il2cpp_class_from_name");
+    _gm=(GetMethod_t)dlsym(h,"il2cpp_class_get_method_from_name");
+    _mp=(MethodPtr_t)dlsym(h,"il2cpp_method_get_pointer");
+    _gf=(GetField_t)dlsym(h,"il2cpp_class_get_field_from_name");
+    _fo=(FieldOffset_t)dlsym(h,"il2cpp_field_get_offset");
+    _sd=(StaticData_t)dlsym(h,"il2cpp_class_get_static_field_data");
+    if(!_cf||!_gm||!_mp) return;
+    
+    // ПРАВИЛЬНЫЕ namespace из dump.cs:
+    o_pc_player=resolve_field("Axlebolt.Standoff.Controls","PlayerControls","_playerController");
+    o_pc_move=resolve_field("Axlebolt.Standoff.Player","PlayerController","_movementController");
+    o_pc_weap=resolve_field("Axlebolt.Standoff.Player","PlayerController","_weaponryController");
+    o_mc_trans=resolve_field("Axlebolt.Standoff.Player.Movement","MovementController","translationParameters");
+    o_mc_jump=resolve_field("Axlebolt.Standoff.Player.Movement","MovementController","IsToJump");
+    o_tp_jump=resolve_field("Axlebolt.Standoff.Player.Movement","PlayerTranslationParameters","jumpParameters");
+    o_gc_recoil=resolve_field("Axlebolt.Standoff.Inventory.Gun","GunController","_recoilMult");
+    o_gc_acc=resolve_field("Axlebolt.Standoff.Inventory.Gun","GunController","_accuracyMult");
+    o_gc_int=resolve_field("Axlebolt.Standoff.Inventory.Gun","GunController","_fireInterval");
+    
+    ptr_on_filter=resolve_method("Axlebolt.Standoff.Player","PlayerController","OnFilterInput",1);
+    ptr_get_inst=resolve_method("Axlebolt.Standoff.Controls","PlayerControls","get_Instance",0);
+    ptr_shells_inst=resolve_method("Fox","ShellsManager","get_Instance",0);
+}
     
     static void hk_filter(void* pc, void* inputs) {
         if(orig_filter) orig_filter(pc,inputs);
