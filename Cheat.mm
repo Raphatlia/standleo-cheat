@@ -35,68 +35,38 @@ namespace hooks {
     static uintptr_t g_base = 0;
     static bool g_ready = false;
     static double c_t = 0;
+    static int hook_calls = 0;
     
-    // Статистика для дебага
-    static bool il2cpp_api_loaded = false;
-    static int api_resolved = 0;
-    static int rva_used = 0;
-    static int hook_calls = 0;  // Сколько раз хук вызвался
-    static int chain_ok = 0;    // Сколько раз цепочка прошла
-    static int chain_fail = 0;  // Сколько раз обрыв
-    
-    typedef void* (*ClassFromName_t)(void*, const char*, const char*);
-    typedef void* (*GetMethod_t)(void*, const char*, int);
-    typedef void* (*MethodPtr_t)(void*);
-    typedef void* (*GetField_t)(void*, const char*);
-    typedef uint32_t (*FieldOffset_t)(void*);
-    typedef void* (*StaticData_t)(void*);
-    typedef void (*Filter_t)(void*, void*);
-    
-    static ClassFromName_t _cf;
-    static GetMethod_t _gm;
-    static MethodPtr_t _mp;
-    static GetField_t _gf;
-    static FieldOffset_t _fo;
-    static StaticData_t _sd;
-    static Filter_t orig_filter = nullptr;
-    
-    static uint32_t o_pc_player = 0, o_pc_weap = 0;
-    static uint32_t o_gc_recoil = 0, o_gc_int = 0;
-    static uint32_t o_pi_jump = 0, o_pi_fire = 0;
+    // Offsets из dump.cs
+    static const uint32_t O_PC_PLAYER = 0x28;      // PlayerControls._playerController
+    static const uint32_t O_PC_MOVE = 0xA8;        // PlayerController.MovementController
+    static const uint32_t O_MC_TRANS = 0x70;       // MovementController.translationParameters
+    static const uint32_t O_TP_JUMP = 0x38;        // PlayerTranslationParameters.jumpParameters
+    static const uint32_t O_JP_BHOP_MULT = 0x10;   // JumpParameters.bhopSpeedMultiplier
+    static const uint32_t O_JP_BHOP_MAX = 0x18;    // JumpParameters.maxBhopSpeed
+    static const uint32_t O_JP_BUNNY_MAX = 0x2C;   // JumpParameters.BunnyJumpMaxSpeed
+    static const uint32_t O_JP_BHOP_FLAG = 0xA4;   // JumpParameters.bhop
+    static const uint32_t O_PC_WEAP = 0x98;        // PlayerController.WeaponryController
+    static const uint32_t O_GC_RECOIL = 0x1A0;     // GunController._recoilMult
+    static const uint32_t O_GC_ACC = 0x1A4;        // GunController._accuracyMult
+    static const uint32_t O_GC_INT = 0xD8;         // GunController._fireInterval
     
     static const uint32_t PI_IS_TO_JUMP = 0x23;
     static const uint32_t PI_IS_TO_FIRE = 0x22;
     
-    // RVA из dump.cs
-    static const uintptr_t RVA_SET_INPUTS = 0x1DA51F4;
-    static const uintptr_t RVA_GET_INSTANCE = 0x1F061E8;
-    static const uintptr_t RVA_GET_WEAPON = 0x1DB2234;
+    static const uintptr_t RVA_GET_KEYBOARD = 0x1F081C0;
+    static const uintptr_t RVA_GET_TOUCH = 0x1F081DC;
     
-    static uintptr_t ptr_set_inputs = 0, ptr_get_inst = 0, ptr_get_weapon = 0;
-    static uintptr_t c_player=0, c_weap=0, c_gun=0;
+    static uintptr_t ptr_get_keyboard = 0, ptr_get_touch = 0;
+    static uintptr_t c_jump_params = 0;  // адрес JumpParameters
+    static uintptr_t c_gun = 0;
     
-    // Лог в файл
     static FILE* log_f = nullptr;
     static void log(const char* fmt, ...) {
-        if (!log_f) {
-            const char* p = "/var/mobile/Containers/Data/Application/";
-            // Пробуем несколько путей
-            const char* paths[] = {
-                "/var/mobile/Containers/Data/Application/standleo_cheat.log",
-                "/tmp/standleo_cheat.log"
-            };
-            for (auto& path : paths) {
-                log_f = fopen(path, "w");
-                if (log_f) break;
-            }
-        }
+        if (!log_f) log_f = fopen("/tmp/standleo_cheat.log", "w");
         if (!log_f) return;
-        va_list args;
-        va_start(args, fmt);
-        vfprintf(log_f, fmt, args);
-        va_end(args);
-        fprintf(log_f, "\n");
-        fflush(log_f);
+        va_list a; va_start(a, fmt); vfprintf(log_f, fmt, a); va_end(a);
+        fprintf(log_f, "\n"); fflush(log_f);
     }
     
     static uintptr_t find_base() {
@@ -113,17 +83,9 @@ namespace hooks {
     template<typename T> static bool wr(uintptr_t a, T v) { if(!valid(a)) return false; *(T*)a=v; return true; }
     
     static bool inline_hook(uintptr_t target, uintptr_t hook, uintptr_t* orig) {
-        log("[Hook] Trying to hook 0x%lx", (unsigned long)target);
-        if(!valid(target)) {
-            log("[Hook] FAIL: invalid target");
-            return false;
-        }
+        if(!valid(target)) return false;
         vm_size_t ps=4096; uintptr_t pg=target&~(ps-1);
-        kern_return_t kr = vm_protect(mach_task_self(),pg,ps,false,VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE);
-        if(kr!=KERN_SUCCESS) {
-            log("[Hook] FAIL: vm_protect error %d", kr);
-            return false;
-        }
+        if(vm_protect(mach_task_self(),pg,ps,false,VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE)!=KERN_SUCCESS) return false;
         uint8_t ob[16]; memcpy(ob,(void*)target,16);
         uint32_t* c=(uint32_t*)target;
         c[0]=0x58000050; c[1]=0xD61F0200; *(uintptr_t*)(c+2)=hook;
@@ -132,211 +94,102 @@ namespace hooks {
         if(orig)*orig=tr;
         vm_protect(mach_task_self(),pg,ps,false,VM_PROT_READ|VM_PROT_EXECUTE);
         sys_icache_invalidate((void*)target,16); sys_icache_invalidate((void*)tr,32);
-        log("[Hook] SUCCESS at 0x%lx, orig=0x%lx", (unsigned long)target, (unsigned long)tr);
         return true;
     }
     
-    static uint32_t resolve_field(const char* ns, const char* cls, const char* fld) {
-        if(!_cf||!_gf||!_fo) return 0;
-        void* k=_cf(nullptr,ns,cls); if(!k) return 0;
-        void* f=_gf(k,fld); if(!f) return 0;
-        return _fo(f);
-    }
+    // Хук на GetKeyboardInputs — instance метод PlayerControls
+    typedef uintptr_t (*GetInputs_t)(uintptr_t this_ptr);
+    static GetInputs_t orig_kb = nullptr;
+    static GetInputs_t orig_touch = nullptr;
     
-    static uintptr_t resolve_method(const char* ns, const char* cls, const char* m, int args) {
-        if(!_cf||!_gm||!_mp) return 0;
-        void* k=_cf(nullptr,ns,cls); if(!k) return 0;
-        void* mm=_gm(k,m,args); if(!mm) return 0;
-        return (uintptr_t)_mp(mm);
-    }
-    
-    static void init_il2cpp() {
-        log("[Init] Starting il2cpp init...");
-        void* h = dlopen("UnityFramework", RTLD_NOW);
-        if (!h) h = dlopen(nullptr, RTLD_NOW);
-        if (!h) {
-            log("[Init] FAIL: dlopen failed");
-            return;
-        }
-        log("[Init] dlopen OK, handle=0x%lx", (unsigned long)h);
+    static uintptr_t hk_kb(uintptr_t pc) {
+        hook_calls++;
+        uintptr_t inputs = orig_kb ? orig_kb(pc) : 0;
         
-        _cf=(ClassFromName_t)dlsym(h,"il2cpp_class_from_name");
-        _gm=(GetMethod_t)dlsym(h,"il2cpp_class_get_method_from_name");
-        _mp=(MethodPtr_t)dlsym(h,"il2cpp_method_get_pointer");
-        _gf=(GetField_t)dlsym(h,"il2cpp_class_get_field_from_name");
-        _fo=(FieldOffset_t)dlsym(h,"il2cpp_field_get_offset");
-        _sd=(StaticData_t)dlsym(h,"il2cpp_class_get_static_field_data");
-        
-        il2cpp_api_loaded = (_cf && _gm && _mp && _gf && _fo) ? true : false;
-        log("[Init] il2cpp API: %s", il2cpp_api_loaded?"LOADED":"NOT FOUND");
-        log("[Init] _cf=0x%lx _gm=0x%lx _mp=0x%lx", (unsigned long)_cf, (unsigned long)_gm, (unsigned long)_mp);
-        
-        // Пробуем API
-        if(il2cpp_api_loaded) {
-            void* test = _cf(nullptr, "UnityEngine", "GameObject");
-            log("[Init] Test GameObject: 0x%lx", (unsigned long)test);
-            
-            if (test) {
-                ptr_set_inputs=resolve_method("Axlebolt.Standoff.Player","PlayerController","SetInputs",2);
-                ptr_get_inst=resolve_method("Axlebolt.Standoff.Controls","PlayerControls","get_Instance",0);
-                ptr_get_weapon=resolve_method("Axlebolt.Standoff.Player.Weaponry","WeaponryController","get_CurrentWeapon",0);
-                
-                o_pc_player=resolve_field("Axlebolt.Standoff.Controls","PlayerControls","_playerController");
-                o_pc_weap=resolve_field("Axlebolt.Standoff.Player","PlayerController","_weaponryController");
-                o_gc_recoil=resolve_field("Axlebolt.Standoff.Inventory.Gun","GunController","_recoilMult");
-                o_gc_int=resolve_field("Axlebolt.Standoff.Inventory.Gun","GunController","_fireInterval");
-                
-                api_resolved = 0;
-                if(ptr_set_inputs) api_resolved++;
-                if(ptr_get_inst) api_resolved++;
-                if(ptr_get_weapon) api_resolved++;
-                
-                log("[Init] API resolved: %d/3 (SetInputs=0x%lx, Instance=0x%lx, Weapon=0x%lx)",
-                    api_resolved, (unsigned long)ptr_set_inputs, (unsigned long)ptr_get_inst, (unsigned long)ptr_get_weapon);
-                
-                if(api_resolved == 3) {
-                    log("[Init] All resolved via API, no RVA fallback needed");
-                    return;
+        // Сохраняем this (PlayerControls) и идём по цепочке
+        if(valid(pc)) {
+            uintptr_t player = rd<uintptr_t>(pc + O_PC_PLAYER);
+            if(valid(player)) {
+                uintptr_t move = rd<uintptr_t>(player + O_PC_MOVE);
+                if(valid(move)) {
+                    uintptr_t trans = rd<uintptr_t>(move + O_MC_TRANS);
+                    if(valid(trans)) {
+                        uintptr_t jump = rd<uintptr_t>(trans + O_TP_JUMP);
+                        if(valid(jump)) {
+                            c_jump_params = jump;
+                            // Патчим bunnyhop параметры
+                            if(g_bunnyhop) {
+                                float mult = (float)g_bhop_speed / 100.0f;
+                                wr<float>(jump + O_JP_BHOP_MULT, mult);
+                                wr<float>(jump + O_JP_BHOP_MAX, 999.0f);
+                                wr<float>(jump + O_JP_BUNNY_MAX, 999.0f);
+                                wr<bool>(jump + O_JP_BHOP_FLAG, true);
+                            }
+                        }
+                    }
+                }
+                // GunController через WeaponryController
+                uintptr_t weap = rd<uintptr_t>(player + O_PC_WEAP);
+                if(valid(weap)) {
+                    // WeaponryController._currentWeapon @ 0x20 (предположительно)
+                    c_gun = rd<uintptr_t>(weap + 0x20);
                 }
             }
         }
         
-        // FALLBACK: RVA
-        log("[Init] Using RVA fallback...");
-        rva_used = 1;
+        if(hook_calls <= 5) {
+            log("[HK] #%d this=0x%lx inputs=0x%lx jump=0x%lx gun=0x%lx",
+                hook_calls, (unsigned long)pc, (unsigned long)inputs,
+                (unsigned long)c_jump_params, (unsigned long)c_gun);
+        }
         
-        uintptr_t old_set = ptr_set_inputs;
-        uintptr_t old_inst = ptr_get_inst;
-        uintptr_t old_weap = ptr_get_weapon;
-        
-        if(!ptr_set_inputs) ptr_set_inputs = g_base + RVA_SET_INPUTS;
-        if(!ptr_get_inst) ptr_get_inst = g_base + RVA_GET_INSTANCE;
-        if(!ptr_get_weapon) ptr_get_weapon = g_base + RVA_GET_WEAPON;
-        
-        // Offsets из dump.cs
-        if(!o_pc_player) o_pc_player = 0x28;
-        if(!o_pc_weap) o_pc_weap = 0x98;
-        if(!o_gc_recoil) o_gc_recoil = 0x1A0;
-        if(!o_gc_int) o_gc_int = 0xD8;
-        
-        log("[Init] RVA fallback: SetInputs 0x%lx->0x%lx, Instance 0x%lx->0x%lx, Weapon 0x%lx->0x%lx",
-            (unsigned long)old_set, (unsigned long)ptr_set_inputs,
-            (unsigned long)old_inst, (unsigned long)ptr_get_inst,
-            (unsigned long)old_weap, (unsigned long)ptr_get_weapon);
+        if(inputs && valid(inputs)) {
+            if(g_bunnyhop) *(bool*)(inputs+PI_IS_TO_JUMP)=true;
+            if(g_wallbang) *(bool*)(inputs+PI_IS_TO_FIRE)=true;
+        }
+        return inputs;
     }
     
-    // Хук на SetInputs
-    typedef void (*SetInputs_t)(void*, void*, float);
-    static SetInputs_t orig_set_inputs = nullptr;
-    
-    static void hk_set_inputs(void* pc, void* inputs, float dt) {
-        hook_calls++;
-        if(hook_calls <= 10) {
-            log("[Hook] SetInputs called #%d, pc=0x%lx, inputs=0x%lx", 
-                hook_calls, (unsigned long)pc, (unsigned long)inputs);
+    static uintptr_t hk_touch(uintptr_t pc) {
+        uintptr_t inputs = orig_touch ? orig_touch(pc) : 0;
+        if(inputs && valid(inputs)) {
+            if(g_bunnyhop) *(bool*)(inputs+PI_IS_TO_JUMP)=true;
+            if(g_wallbang) *(bool*)(inputs+PI_IS_TO_FIRE)=true;
         }
-        
-        if(orig_set_inputs) orig_set_inputs(pc, inputs, dt);
-        
-        if(inputs && valid((uintptr_t)inputs)) {
-            uintptr_t i=(uintptr_t)inputs;
-            uint32_t j=o_pi_jump?o_pi_jump:PI_IS_TO_JUMP;
-            uint32_t f=o_pi_fire?o_pi_fire:PI_IS_TO_FIRE;
-            if(g_bunnyhop) *(bool*)(i+j)=true;
-            if(g_wallbang) *(bool*)(i+f)=true;
-        }
-    }
-    
-    static uintptr_t get_inst() { 
-        if(!ptr_get_inst) return 0; 
-        uintptr_t r = ((uintptr_t(*)())ptr_get_inst)();
-        if(hook_calls <= 5) log("[Cache] get_Instance() = 0x%lx", (unsigned long)r);
-        return r;
-    }
-    
-    static uintptr_t get_weapon(uintptr_t weap_ctrl) { 
-        if(!ptr_get_weapon||!valid(weap_ctrl)) return 0; 
-        uintptr_t r = ((uintptr_t(*)(uintptr_t))ptr_get_weapon)(weap_ctrl);
-        if(hook_calls <= 5) log("[Cache] get_Weapon(0x%lx) = 0x%lx", (unsigned long)weap_ctrl, (unsigned long)r);
-        return r;
-    }
-    
-    static void cache() {
-        double now=ImGui::GetTime(); if(now-c_t<0.5) return; c_t=now;
-        
-        uintptr_t ctl=get_inst();
-        if(!valid(ctl)) {
-            chain_fail++;
-            if(chain_fail <= 5) log("[Cache] FAIL: Instance invalid 0x%lx", (unsigned long)ctl);
-            c_player = c_weap = c_gun = 0;
-            return;
-        }
-        
-        c_player=rd<uintptr_t>(ctl+o_pc_player);
-        if(!valid(c_player)) {
-            chain_fail++;
-            if(chain_fail <= 5) log("[Cache] FAIL: Player invalid 0x%lx (offset 0x%x)", (unsigned long)c_player, o_pc_player);
-            c_weap = c_gun = 0;
-            return;
-        }
-        
-        c_weap=rd<uintptr_t>(c_player+o_pc_weap);
-        if(!valid(c_weap)) {
-            chain_fail++;
-            if(chain_fail <= 5) log("[Cache] FAIL: Weaponry invalid 0x%lx (offset 0x%x)", (unsigned long)c_weap, o_pc_weap);
-            c_gun = 0;
-            return;
-        }
-        
-        c_gun=get_weapon(c_weap);
-        if(!valid(c_gun)) {
-            chain_fail++;
-            if(chain_fail <= 5) log("[Cache] FAIL: Gun invalid 0x%lx", (unsigned long)c_gun);
-            return;
-        }
-        
-        chain_ok++;
-        if(chain_ok <= 3) log("[Cache] OK: Player=0x%lx, Weaponry=0x%lx, Gun=0x%lx", 
-                              (unsigned long)c_player, (unsigned long)c_weap, (unsigned long)c_gun);
+        return inputs;
     }
     
     static void norecoil() {
         if(!g_norecoil||!valid(c_gun)) return;
-        wr<float>(c_gun+o_gc_recoil,0.f);
+        wr<float>(c_gun+O_GC_RECOIL,0.f);
+        wr<float>(c_gun+O_GC_ACC,0.f);
     }
     
     static void fastfire() {
         if(!g_fast_fire||!valid(c_gun)) return;
-        wr<float>(c_gun+o_gc_int,0.01f);
+        wr<float>(c_gun+O_GC_INT,0.01f);
     }
     
     static void init() {
         if(g_ready) return;
-        g_base=find_base(); 
-        g_ready=(g_base!=0);
-        log("[Init] Base=0x%lx, Ready=%d", (unsigned long)g_base, g_ready);
+        g_base=find_base(); g_ready=(g_base!=0);
+        if(!g_ready) return;
         
-        if(g_ready) {
-            init_il2cpp();
-            if(ptr_set_inputs && valid(ptr_set_inputs)) {
-                log("[Init] Hooking SetInputs at 0x%lx (RVA=0x%lx)", 
-                    (unsigned long)ptr_set_inputs, (unsigned long)(ptr_set_inputs - g_base));
-                inline_hook(ptr_set_inputs,(uintptr_t)hk_set_inputs,(uintptr_t*)&orig_set_inputs);
-            } else {
-                log("[Init] FAIL: SetInputs not resolved");
-            }
-        }
+        ptr_get_keyboard = g_base + RVA_GET_KEYBOARD;
+        ptr_get_touch = g_base + RVA_GET_TOUCH;
+        
+        log("[Init] base=0x%lx kb=0x%lx touch=0x%lx",
+            (unsigned long)g_base,(unsigned long)ptr_get_keyboard,(unsigned long)ptr_get_touch);
+        
+        inline_hook(ptr_get_keyboard,(uintptr_t)hk_kb,(uintptr_t*)&orig_kb);
+        inline_hook(ptr_get_touch,(uintptr_t)hk_touch,(uintptr_t*)&orig_touch);
     }
     
     static void update() {
-        if(!g_ready) init(); 
-        if(!g_ready) return;
-        cache(); 
-        norecoil(); 
-        fastfire();
+        if(!g_ready) init(); if(!g_ready) return;
+        norecoil(); fastfire();
     }
 }
-
 // ===== Аниматор =====
 static float anim_f(ImGuiID id, float target, float dur = 0.10f) {
     static std::unordered_map<ImGuiID,float> m;
@@ -858,25 +711,14 @@ static AntisocialGUIManager* sharedInst=nil;
                 } else if(self.m_current==4){
                  begin_category("Debug");
                  ImGui::TextColored(hooks::g_ready?ImVec4(0,1,0,1):ImVec4(1,0,0,1), "Base: 0x%lx", (unsigned long)hooks::g_base);
-                 ImGui::TextColored(hooks::il2cpp_api_loaded?ImVec4(0,1,0,1):ImVec4(1,0,0,1), 
-                                    "il2cpp API: %s", hooks::il2cpp_api_loaded?"LOADED":"NOT FOUND");
-                 ImGui::Text("API resolved: %d/3", hooks::api_resolved);
-                 ImGui::TextColored(hooks::rva_used?ImVec4(1,1,0,1):ImVec4(0,1,0,1),
-                                    "RVA fallback: %s", hooks::rva_used?"ACTIVE":"not needed");
+                 ImGui::Text("KB hook: 0x%lx", (unsigned long)hooks::ptr_get_keyboard);
+                 ImGui::Text("Touch hook: 0x%lx", (unsigned long)hooks::ptr_get_touch);
                  ImGui::Separator();
-                 ImGui::Text("SetInputs: 0x%lx %s", (unsigned long)hooks::ptr_set_inputs, hooks::ptr_set_inputs?"OK":"FAIL");
-                 ImGui::Text("get_Instance: 0x%lx %s", (unsigned long)hooks::ptr_get_inst, hooks::ptr_get_inst?"OK":"FAIL");
-                 ImGui::Text("get_Weapon: 0x%lx %s", (unsigned long)hooks::ptr_get_weapon, hooks::ptr_get_weapon?"OK":"FAIL");
-                 ImGui::Separator();
-                 ImGui::Text("Player: 0x%lx", (unsigned long)hooks::c_player);
-                 ImGui::Text("Weaponry: 0x%lx", (unsigned long)hooks::c_weap);
+                 ImGui::Text("JumpParams: 0x%lx", (unsigned long)hooks::c_jump_params);
                  ImGui::Text("Gun: 0x%lx", (unsigned long)hooks::c_gun);
                  ImGui::Separator();
-                 ImGui::TextColored(hooks::hook_calls>0?ImVec4(0,1,0,1):ImVec4(1,0,0,1), 
-                                    "Hook calls: %d %s", hooks::hook_calls, hooks::hook_calls>0?"WORKING":"DEAD");
-                 ImGui::Text("Chain OK: %d | Fail: %d", hooks::chain_ok, hooks::chain_fail);
-                 ImGui::TextColored(hooks::c_gun?ImVec4(0,1,0,1):ImVec4(1,0,0,1), 
-                                    "Gun target: %s", hooks::c_gun?"FOUND":"NULL");
+                 ImGui::TextColored(hooks::hook_calls>0?ImVec4(0,1,0,1):ImVec4(1,0,0,1), "Hook calls: %d", hooks::hook_calls);
+                 ImGui::Text("Speed mult: %.2fx", (float)g_bhop_speed/100.f);
                  end_category();
                 }
                 } else {
