@@ -34,11 +34,9 @@ static CGPoint g_touchScreenPos = CGPointZero;
 namespace hooks {
     static uintptr_t g_base = 0;
     static bool g_ready = false;
-    static double c_t = 0;
     static int hook_calls = 0;
     
-    // Offsets из dump.cs
-    static const uint32_t O_PC_PLAYER = 0x28;      // PlayerControls._playerController
+    // Offsets из dump.cs (проверенные)
     static const uint32_t O_PC_MOVE = 0xA8;        // PlayerController.MovementController
     static const uint32_t O_MC_TRANS = 0x70;       // MovementController.translationParameters
     static const uint32_t O_TP_JUMP = 0x38;        // PlayerTranslationParameters.jumpParameters
@@ -47,18 +45,15 @@ namespace hooks {
     static const uint32_t O_JP_BUNNY_MAX = 0x2C;   // JumpParameters.BunnyJumpMaxSpeed
     static const uint32_t O_JP_BHOP_FLAG = 0xA4;   // JumpParameters.bhop
     static const uint32_t O_PC_WEAP = 0x98;        // PlayerController.WeaponryController
-    static const uint32_t O_GC_RECOIL = 0x1A0;     // GunController._recoilMult
-    static const uint32_t O_GC_ACC = 0x1A4;        // GunController._accuracyMult
-    static const uint32_t O_GC_INT = 0xD8;         // GunController._fireInterval
     
     static const uint32_t PI_IS_TO_JUMP = 0x23;
     static const uint32_t PI_IS_TO_FIRE = 0x22;
     
-    static const uintptr_t RVA_GET_KEYBOARD = 0x1F081C0;
-    static const uintptr_t RVA_GET_TOUCH = 0x1F081DC;
+    // RVA из dump.cs (SetInputs — НЕ stub, мы его видели)
+    static const uintptr_t RVA_SET_INPUTS = 0x1DA51F4;
     
-    static uintptr_t ptr_get_keyboard = 0, ptr_get_touch = 0;
-    static uintptr_t c_jump_params = 0;  // адрес JumpParameters
+    static uintptr_t ptr_set_inputs = 0;
+    static uintptr_t c_jump_params = 0;
     static uintptr_t c_gun = 0;
     
     static FILE* log_f = nullptr;
@@ -97,77 +92,66 @@ namespace hooks {
         return true;
     }
     
-    // Хук на GetKeyboardInputs — instance метод PlayerControls
-    typedef uintptr_t (*GetInputs_t)(uintptr_t this_ptr);
-    static GetInputs_t orig_kb = nullptr;
-    static GetInputs_t orig_touch = nullptr;
+    // Хук на SetInputs(PlayerInputs* inputs, float deltaTime)
+    // this = PlayerController*
+    typedef void (*SetInputs_t)(uintptr_t this_ptr, uintptr_t inputs, float dt);
+    static SetInputs_t orig_set_inputs = nullptr;
     
-    static uintptr_t hk_kb(uintptr_t pc) {
+    static void hk_set_inputs(uintptr_t pc, uintptr_t inputs, float dt) {
         hook_calls++;
-        uintptr_t inputs = orig_kb ? orig_kb(pc) : 0;
         
-        // Сохраняем this (PlayerControls) и идём по цепочке
+        // Идём по цепочке от PlayerController
         if(valid(pc)) {
-            uintptr_t player = rd<uintptr_t>(pc + O_PC_PLAYER);
-            if(valid(player)) {
-                uintptr_t move = rd<uintptr_t>(player + O_PC_MOVE);
-                if(valid(move)) {
-                    uintptr_t trans = rd<uintptr_t>(move + O_MC_TRANS);
-                    if(valid(trans)) {
-                        uintptr_t jump = rd<uintptr_t>(trans + O_TP_JUMP);
-                        if(valid(jump)) {
-                            c_jump_params = jump;
-                            // Патчим bunnyhop параметры
-                            if(g_bunnyhop) {
-                                float mult = (float)g_bhop_speed / 100.0f;
-                                wr<float>(jump + O_JP_BHOP_MULT, mult);
-                                wr<float>(jump + O_JP_BHOP_MAX, 999.0f);
-                                wr<float>(jump + O_JP_BUNNY_MAX, 999.0f);
-                                wr<bool>(jump + O_JP_BHOP_FLAG, true);
-                            }
+            uintptr_t move = rd<uintptr_t>(pc + O_PC_MOVE);
+            if(valid(move)) {
+                uintptr_t trans = rd<uintptr_t>(move + O_MC_TRANS);
+                if(valid(trans)) {
+                    uintptr_t jump = rd<uintptr_t>(trans + O_TP_JUMP);
+                    if(valid(jump)) {
+                        c_jump_params = jump;
+                        if(g_bunnyhop) {
+                            float mult = (float)g_bhop_speed / 100.0f;
+                            wr<float>(jump + O_JP_BHOP_MULT, mult);
+                            wr<float>(jump + O_JP_BHOP_MAX, 999.0f);
+                            wr<float>(jump + O_JP_BUNNY_MAX, 999.0f);
+                            wr<bool>(jump + O_JP_BHOP_FLAG, true);
                         }
                     }
                 }
-                // GunController через WeaponryController
-                uintptr_t weap = rd<uintptr_t>(player + O_PC_WEAP);
-                if(valid(weap)) {
-                    // WeaponryController._currentWeapon @ 0x20 (предположительно)
-                    c_gun = rd<uintptr_t>(weap + 0x20);
-                }
+            }
+            // GunController через WeaponryController
+            uintptr_t weap = rd<uintptr_t>(pc + O_PC_WEAP);
+            if(valid(weap)) {
+                // WeaponryController._currentWeapon — попробуем offset 0x20
+                c_gun = rd<uintptr_t>(weap + 0x20);
             }
         }
         
-        if(hook_calls <= 5) {
-            log("[HK] #%d this=0x%lx inputs=0x%lx jump=0x%lx gun=0x%lx",
+        if(hook_calls <= 10) {
+            log("[HK] #%d pc=0x%lx inputs=0x%lx jump=0x%lx gun=0x%lx",
                 hook_calls, (unsigned long)pc, (unsigned long)inputs,
                 (unsigned long)c_jump_params, (unsigned long)c_gun);
         }
         
+        // Модифицируем PlayerInputs
         if(inputs && valid(inputs)) {
             if(g_bunnyhop) *(bool*)(inputs+PI_IS_TO_JUMP)=true;
             if(g_wallbang) *(bool*)(inputs+PI_IS_TO_FIRE)=true;
         }
-        return inputs;
-    }
-    
-    static uintptr_t hk_touch(uintptr_t pc) {
-        uintptr_t inputs = orig_touch ? orig_touch(pc) : 0;
-        if(inputs && valid(inputs)) {
-            if(g_bunnyhop) *(bool*)(inputs+PI_IS_TO_JUMP)=true;
-            if(g_wallbang) *(bool*)(inputs+PI_IS_TO_FIRE)=true;
-        }
-        return inputs;
+        
+        // Вызываем оригинал
+        if(orig_set_inputs) orig_set_inputs(pc, inputs, dt);
     }
     
     static void norecoil() {
         if(!g_norecoil||!valid(c_gun)) return;
-        wr<float>(c_gun+O_GC_RECOIL,0.f);
-        wr<float>(c_gun+O_GC_ACC,0.f);
+        wr<float>(c_gun+0x1A0,0.f);  // _recoilMult
+        wr<float>(c_gun+0x1A4,0.f);  // _accuracyMult
     }
     
     static void fastfire() {
         if(!g_fast_fire||!valid(c_gun)) return;
-        wr<float>(c_gun+O_GC_INT,0.01f);
+        wr<float>(c_gun+0xD8,0.01f);  // _fireInterval
     }
     
     static void init() {
@@ -175,14 +159,12 @@ namespace hooks {
         g_base=find_base(); g_ready=(g_base!=0);
         if(!g_ready) return;
         
-        ptr_get_keyboard = g_base + RVA_GET_KEYBOARD;
-        ptr_get_touch = g_base + RVA_GET_TOUCH;
+        ptr_set_inputs = g_base + RVA_SET_INPUTS;
         
-        log("[Init] base=0x%lx kb=0x%lx touch=0x%lx",
-            (unsigned long)g_base,(unsigned long)ptr_get_keyboard,(unsigned long)ptr_get_touch);
+        log("[Init] base=0x%lx set_inputs=0x%lx",
+            (unsigned long)g_base, (unsigned long)ptr_set_inputs);
         
-        inline_hook(ptr_get_keyboard,(uintptr_t)hk_kb,(uintptr_t*)&orig_kb);
-        inline_hook(ptr_get_touch,(uintptr_t)hk_touch,(uintptr_t*)&orig_touch);
+        inline_hook(ptr_set_inputs,(uintptr_t)hk_set_inputs,(uintptr_t*)&orig_set_inputs);
     }
     
     static void update() {
