@@ -35,26 +35,28 @@ namespace hooks {
     static uintptr_t g_base = 0;
     static bool g_ready = false;
     static int hook_calls = 0;
+    static bool hook_installed = false;
     
-    // Offsets из dump.cs (проверенные)
-    static const uint32_t O_PC_MOVE = 0xA8;        // PlayerController.MovementController
-    static const uint32_t O_MC_TRANS = 0x70;       // MovementController.translationParameters
-    static const uint32_t O_TP_JUMP = 0x38;        // PlayerTranslationParameters.jumpParameters
-    static const uint32_t O_JP_BHOP_MULT = 0x10;   // JumpParameters.bhopSpeedMultiplier
-    static const uint32_t O_JP_BHOP_MAX = 0x18;    // JumpParameters.maxBhopSpeed
-    static const uint32_t O_JP_BUNNY_MAX = 0x2C;   // JumpParameters.BunnyJumpMaxSpeed
-    static const uint32_t O_JP_BHOP_FLAG = 0xA4;   // JumpParameters.bhop
-    static const uint32_t O_PC_WEAP = 0x98;        // PlayerController.WeaponryController
+    // Offsets из dump.cs (подтверждённые)
+    static const uint32_t O_PC_MOVE = 0xA8;
+    static const uint32_t O_MC_TRANS = 0x70;
+    static const uint32_t O_TP_JUMP = 0x38;
+    static const uint32_t O_JP_BHOP_MULT = 0x10;
+    static const uint32_t O_JP_BHOP_MAX = 0x18;
+    static const uint32_t O_JP_BUNNY_MAX = 0x2C;
+    static const uint32_t O_JP_BHOP_FLAG = 0xA4;
+    static const uint32_t O_PC_WEAP = 0x98;
     
     static const uint32_t PI_IS_TO_JUMP = 0x23;
     static const uint32_t PI_IS_TO_FIRE = 0x22;
     
-    // RVA из dump.cs (SetInputs — НЕ stub, мы его видели)
     static const uintptr_t RVA_SET_INPUTS = 0x1DA51F4;
     
     static uintptr_t ptr_set_inputs = 0;
     static uintptr_t c_jump_params = 0;
     static uintptr_t c_gun = 0;
+    static uint32_t first_word_before = 0;
+    static uint32_t first_word_after = 0;
     
     static FILE* log_f = nullptr;
     static void log(const char* fmt, ...) {
@@ -78,29 +80,70 @@ namespace hooks {
     template<typename T> static bool wr(uintptr_t a, T v) { if(!valid(a)) return false; *(T*)a=v; return true; }
     
     static bool inline_hook(uintptr_t target, uintptr_t hook, uintptr_t* orig) {
-        if(!valid(target)) return false;
-        vm_size_t ps=4096; uintptr_t pg=target&~(ps-1);
-        if(vm_protect(mach_task_self(),pg,ps,false,VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE)!=KERN_SUCCESS) return false;
-        uint8_t ob[16]; memcpy(ob,(void*)target,16);
-        uint32_t* c=(uint32_t*)target;
-        c[0]=0x58000050; c[1]=0xD61F0200; *(uintptr_t*)(c+2)=hook;
-        uintptr_t tr=(uintptr_t)malloc(64); memcpy((void*)tr,ob,16);
-        c=(uint32_t*)(tr+16); c[0]=0x58000050; c[1]=0xD61F0200; *(uintptr_t*)(c+2)=target+16;
-        if(orig)*orig=tr;
-        vm_protect(mach_task_self(),pg,ps,false,VM_PROT_READ|VM_PROT_EXECUTE);
-        sys_icache_invalidate((void*)target,16); sys_icache_invalidate((void*)tr,32);
-        return true;
+        if(!valid(target)) {
+            log("[Hook] FAIL: invalid target 0x%lx", (unsigned long)target);
+            return false;
+        }
+        
+        // Сохраняем оригинальные байты ДО хука
+        first_word_before = *(uint32_t*)target;
+        log("[Hook] Before hook: first word = 0x%08X", first_word_before);
+        
+        vm_size_t ps=4096; 
+        uintptr_t pg=target&~(ps-1);
+        kern_return_t kr = vm_protect(mach_task_self(), pg, ps, false, 
+                                       VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE);
+        if(kr != KERN_SUCCESS) {
+            log("[Hook] FAIL: vm_protect error %d", kr);
+            return false;
+        }
+        
+        uint8_t ob[16]; 
+        memcpy(ob, (void*)target, 16);
+        
+        uint32_t* c = (uint32_t*)target;
+        c[0] = 0x58000050;  // LDR X16, #8
+        c[1] = 0xD61F0200;  // BR X16
+        *(uintptr_t*)(c+2) = hook;
+        
+        uintptr_t tr = (uintptr_t)malloc(64);
+        memcpy((void*)tr, ob, 16);
+        c = (uint32_t*)(tr+16);
+        c[0] = 0x58000050;
+        c[1] = 0xD61F0200;
+        *(uintptr_t*)(c+2) = target + 16;
+        
+        if(orig) *orig = tr;
+        
+        vm_protect(mach_task_self(), pg, ps, false, VM_PROT_READ|VM_PROT_EXECUTE);
+        sys_icache_invalidate((void*)target, 16);
+        sys_icache_invalidate((void*)tr, 32);
+        
+        // Проверяем что хук встал
+        first_word_after = *(uint32_t*)target;
+        log("[Hook] After hook: first word = 0x%08X (expected 0x58000050)", first_word_after);
+        
+        if(first_word_after == 0x58000050) {
+            log("[Hook] SUCCESS: hook installed at 0x%lx", (unsigned long)target);
+            return true;
+        } else {
+            log("[Hook] FAIL: bytes not written correctly");
+            return false;
+        }
     }
     
-    // Хук на SetInputs(PlayerInputs* inputs, float deltaTime)
-    // this = PlayerController*
     typedef void (*SetInputs_t)(uintptr_t this_ptr, uintptr_t inputs, float dt);
     static SetInputs_t orig_set_inputs = nullptr;
     
     static void hk_set_inputs(uintptr_t pc, uintptr_t inputs, float dt) {
         hook_calls++;
         
-        // Идём по цепочке от PlayerController
+        if(hook_calls <= 10) {
+            log("[HK] #%d pc=0x%lx inputs=0x%lx dt=%.3f",
+                hook_calls, (unsigned long)pc, (unsigned long)inputs, dt);
+        }
+        
+        // Цепочка bunnyhop
         if(valid(pc)) {
             uintptr_t move = rd<uintptr_t>(pc + O_PC_MOVE);
             if(valid(move)) {
@@ -119,24 +162,18 @@ namespace hooks {
                     }
                 }
             }
-            // GunController через WeaponryController
+            
+            // GunController
             uintptr_t weap = rd<uintptr_t>(pc + O_PC_WEAP);
             if(valid(weap)) {
-                // WeaponryController._currentWeapon — попробуем offset 0x20
                 c_gun = rd<uintptr_t>(weap + 0x20);
             }
         }
         
-        if(hook_calls <= 10) {
-            log("[HK] #%d pc=0x%lx inputs=0x%lx jump=0x%lx gun=0x%lx",
-                hook_calls, (unsigned long)pc, (unsigned long)inputs,
-                (unsigned long)c_jump_params, (unsigned long)c_gun);
-        }
-        
-        // Модифицируем PlayerInputs
+        // Модификация PlayerInputs
         if(inputs && valid(inputs)) {
-            if(g_bunnyhop) *(bool*)(inputs+PI_IS_TO_JUMP)=true;
-            if(g_wallbang) *(bool*)(inputs+PI_IS_TO_FIRE)=true;
+            if(g_bunnyhop) *(bool*)(inputs + PI_IS_TO_JUMP) = true;
+            if(g_wallbang) *(bool*)(inputs + PI_IS_TO_FIRE) = true;
         }
         
         // Вызываем оригинал
@@ -144,32 +181,57 @@ namespace hooks {
     }
     
     static void norecoil() {
-        if(!g_norecoil||!valid(c_gun)) return;
-        wr<float>(c_gun+0x1A0,0.f);  // _recoilMult
-        wr<float>(c_gun+0x1A4,0.f);  // _accuracyMult
+        if(!g_norecoil || !valid(c_gun)) return;
+        wr<float>(c_gun + 0x1A0, 0.f);  // _recoilMult
+        wr<float>(c_gun + 0x1A4, 0.f);  // _accuracyMult
     }
     
     static void fastfire() {
-        if(!g_fast_fire||!valid(c_gun)) return;
-        wr<float>(c_gun+0xD8,0.01f);  // _fireInterval
+        if(!g_fast_fire || !valid(c_gun)) return;
+        wr<float>(c_gun + 0xD8, 0.01f);  // _fireInterval
     }
     
     static void init() {
         if(g_ready) return;
-        g_base=find_base(); g_ready=(g_base!=0);
-        if(!g_ready) return;
+        
+        g_base = find_base();
+        g_ready = (g_base != 0);
+        
+        if(!g_ready) {
+            log("[Init] FAIL: UnityFramework base not found");
+            return;
+        }
+        
+        log("[Init] Base: 0x%lx", (unsigned long)g_base);
         
         ptr_set_inputs = g_base + RVA_SET_INPUTS;
+        log("[Init] SetInputs address: 0x%lx (RVA=0x%lx)", 
+            (unsigned long)ptr_set_inputs, RVA_SET_INPUTS);
         
-        log("[Init] base=0x%lx set_inputs=0x%lx",
-            (unsigned long)g_base, (unsigned long)ptr_set_inputs);
+        // Проверяем что адрес валидный
+        if(!valid(ptr_set_inputs)) {
+            log("[Init] FAIL: SetInputs address invalid");
+            return;
+        }
         
-        inline_hook(ptr_set_inputs,(uintptr_t)hk_set_inputs,(uintptr_t*)&orig_set_inputs);
+        // Устанавливаем хук
+        hook_installed = inline_hook(ptr_set_inputs, 
+                                      (uintptr_t)hk_set_inputs, 
+                                      (uintptr_t*)&orig_set_inputs);
+        
+        if(hook_installed) {
+            log("[Init] Hook installed successfully");
+        } else {
+            log("[Init] Hook installation failed");
+        }
     }
     
     static void update() {
-        if(!g_ready) init(); if(!g_ready) return;
-        norecoil(); fastfire();
+        if(!g_ready) init();
+        if(!g_ready) return;
+        
+        norecoil();
+        fastfire();
     }
 }
 // ===== Аниматор =====
@@ -692,15 +754,35 @@ static AntisocialGUIManager* sharedInst=nil;
                     begin_category("Strafe"); internal_toggle("Auto Strafe",&g_auto_strafe); end_category();
                 } else if(self.m_current==4){
                  begin_category("Debug");
-                 ImGui::TextColored(hooks::g_ready?ImVec4(0,1,0,1):ImVec4(1,0,0,1), "Base: 0x%lx", (unsigned long)hooks::g_base);
-                 ImGui::Text("KB hook: 0x%lx", (unsigned long)hooks::ptr_get_keyboard);
-                 ImGui::Text("Touch hook: 0x%lx", (unsigned long)hooks::ptr_get_touch);
+    
+                 // Base и хук
+                 ImGui::TextColored(hooks::g_ready ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1), 
+                                    "Base: 0x%lx", (unsigned long)hooks::g_base);
+                 ImGui::Text("SetInputs: 0x%lx", (unsigned long)hooks::ptr_set_inputs);
+    
+    // Статус хука
+                 ImGui::TextColored(hooks::hook_installed ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1),
+                                    "Hook: %s", hooks::hook_installed ? "INSTALLED" : "FAILED");
+    
+    // Проверка байтов
+                 ImGui::Text("Before: 0x%08X", hooks::first_word_before);
+                 ImGui::Text("After:  0x%08X", hooks::first_word_after);
+                 ImGui::TextColored(hooks::first_word_after == 0x58000050 ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1),
+                       "Bytes: %s", hooks::first_word_after == 0x58000050 ? "OK" : "WRONG");
+    
                  ImGui::Separator();
+    
+    // Цепочка
                  ImGui::Text("JumpParams: 0x%lx", (unsigned long)hooks::c_jump_params);
                  ImGui::Text("Gun: 0x%lx", (unsigned long)hooks::c_gun);
+    
                  ImGui::Separator();
-                 ImGui::TextColored(hooks::hook_calls>0?ImVec4(0,1,0,1):ImVec4(1,0,0,1), "Hook calls: %d", hooks::hook_calls);
-                 ImGui::Text("Speed mult: %.2fx", (float)g_bhop_speed/100.f);
+    
+    // Счётчики
+                 ImGui::TextColored(hooks::hook_calls > 0 ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1),
+                       "Hook calls: %d", hooks::hook_calls);
+                 ImGui::Text("Speed mult: %.2fx", (float)g_bhop_speed / 100.f);
+    
                  end_category();
                 }
                 } else {
