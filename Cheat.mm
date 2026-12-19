@@ -1,4 +1,4 @@
-#import <UIKit/UIKit.h>
+ #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include "imgui.h"
@@ -10,14 +10,12 @@
 #include <string>
 #include <cmath>
 #include <cstdio>
-#include <cstdarg>
 #include <functional>
 #include <unordered_map>
 #include <mach-o/dyld.h>
 #include <cstring>
 #include <libkern/OSCacheControl.h>
 #include <dlfcn.h>
-#include <mach/mach.h>
 
 // ===== Состояния =====
 static bool g_bunnyhop = false, g_norecoil = false, g_wallbang = false;
@@ -30,198 +28,212 @@ static int  g_slider2 = 0;
 static int  g_esp_dist = 150;
 static ImVec4 g_col1 = ImVec4(1,0,0,1), g_col2 = ImVec4(0,1,0,1);
 static int g_bhop_speed = 150;
+
 static CGPoint g_touchScreenPos = CGPointZero;
 
 namespace hooks {
-static uintptr_t g_base = 0;
-static bool g_ready = false;
-static int hook_calls = 0;
-static bool hook_installed = false;
-
-// Offsets из dump.cs (подтверждённые для STANDLEO 3.8)
-static const uint32_t O_PC_MOVE = 0xA8;
-static const uint32_t O_MC_TRANS = 0x70;
-static const uint32_t O_TP_JUMP = 0x38;
-static const uint32_t O_JP_BHOP_MULT = 0x10;
-static const uint32_t O_JP_BHOP_MAX = 0x18;
-static const uint32_t O_JP_BUNNY_MAX = 0x2C;
-static const uint32_t O_JP_BHOP_FLAG = 0xA4;
-static const uint32_t O_PC_WEAP = 0x98;
-static const uint32_t O_WEAP_GUN = 0x90; // WeaponryController.CurrentWeapon
-
-static const uint32_t PI_IS_TO_JUMP = 0x23;
-static const uint32_t PI_IS_TO_FIRE = 0x22;
-
-static const uintptr_t RVA_SET_INPUTS = 0x1DF2BD4; // STANDLEO 3.8
-
-static uintptr_t ptr_set_inputs = 0;
-static uintptr_t c_jump_params = 0;
-static uintptr_t c_gun = 0;
-static uint32_t first_word_before = 0;
-static uint32_t first_word_after = 0;
-
-static FILE* log_f = nullptr;
-static void log(const char* fmt, ...) {
-    if (!log_f) log_f = fopen("/tmp/standleo_cheat.log", "w");
-    if (!log_f) return;
-    va_list a; va_start(a, fmt); vfprintf(log_f, fmt, a); va_end(a);
-    fprintf(log_f, "\n"); fflush(log_f);
-}
-
-static uintptr_t find_base() {
-    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
-        const char* n = _dyld_get_image_name(i);
-        if (n && strstr(n, "UnityFramework"))
-            return (uintptr_t)_dyld_get_image_header(i);
+    static uintptr_t g_base = 0;
+    static bool g_ready = false;
+    static int hook_calls = 0;
+    static bool hook_installed = false;
+    
+    // Offsets из dump.cs (подтверждённые)
+    static const uint32_t O_PC_MOVE = 0xA8;
+    static const uint32_t O_MC_TRANS = 0x70;
+    static const uint32_t O_TP_JUMP = 0x38;
+    static const uint32_t O_JP_BHOP_MULT = 0x10;
+    static const uint32_t O_JP_BHOP_MAX = 0x18;
+    static const uint32_t O_JP_BUNNY_MAX = 0x2C;
+    static const uint32_t O_JP_BHOP_FLAG = 0xA4;
+    static const uint32_t O_PC_WEAP = 0x98;
+    
+    static const uint32_t PI_IS_TO_JUMP = 0x23;
+    static const uint32_t PI_IS_TO_FIRE = 0x22;
+    
+    static const uintptr_t RVA_SET_INPUTS = 0x1DF2BD4; // PlayerController.SetInputs (STANDLEO 3.8 / global-metadata v31)
+    
+    static uintptr_t ptr_set_inputs = 0;
+    static uintptr_t c_jump_params = 0;
+    static uintptr_t c_gun = 0;
+    static uint32_t first_word_before = 0;
+    static uint32_t first_word_after = 0;
+    
+    static FILE* log_f = nullptr;
+    static void log(const char* fmt, ...) {
+        if (!log_f) log_f = fopen("/tmp/standleo_cheat.log", "w");
+        if (!log_f) return;
+        va_list a; va_start(a, fmt); vfprintf(log_f, fmt, a); va_end(a);
+        fprintf(log_f, "\n"); fflush(log_f);
     }
-    return 0;
-}
-
-static bool valid(uintptr_t p) { return p > 0x100000000ull && p < 0x7fffffffffull; }
-template<typename T> static T rd(uintptr_t a) { return valid(a)?*(T*)a:T(0); }
-template<typename T> static bool wr(uintptr_t a, T v) { if(!valid(a)) return false; *(T*)a=v; return true; }
-
-static bool inline_hook(uintptr_t target, uintptr_t hook, uintptr_t* orig) {
-    if(!valid(target)) {
-        log("[Hook] FAIL: invalid target 0x%lx", (unsigned long)target);
-        return false;
+    
+    static uintptr_t find_base() {
+        for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+            const char* n = _dyld_get_image_name(i);
+            if (n && strstr(n, "UnityFramework"))
+                return (uintptr_t)_dyld_get_image_header(i);
+        }
+        return 0;
     }
-    first_word_before = *(uint32_t*)target;
-    log("[Hook] Before hook: first word = 0x%08X", first_word_before);
-
-    vm_size_t ps=4096;
-    uintptr_t pg=target&~(ps-1);
-    kern_return_t kr = vm_protect(mach_task_self(), pg, ps, false,
-                                   VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE);
-    if(kr != KERN_SUCCESS) {
-        log("[Hook] FAIL: vm_protect error %d", kr);
-        return false;
+    
+    static bool valid(uintptr_t p) { return p > 0x100000000ull && p < 0x7fffffffffull; }
+    template<typename T> static T rd(uintptr_t a) { return valid(a)?*(T*)a:T(0); }
+    template<typename T> static bool wr(uintptr_t a, T v) { if(!valid(a)) return false; *(T*)a=v; return true; }
+    
+    static bool inline_hook(uintptr_t target, uintptr_t hook, uintptr_t* orig) {
+        if(!valid(target)) {
+            log("[Hook] FAIL: invalid target 0x%lx", (unsigned long)target);
+            return false;
+        }
+        
+        // Сохраняем оригинальные байты ДО хука
+        first_word_before = *(uint32_t*)target;
+        log("[Hook] Before hook: first word = 0x%08X", first_word_before);
+        
+        vm_size_t ps=4096; 
+        uintptr_t pg=target&~(ps-1);
+        kern_return_t kr = vm_protect(mach_task_self(), pg, ps, false, 
+                                       VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE);
+        if(kr != KERN_SUCCESS) {
+            log("[Hook] FAIL: vm_protect error %d", kr);
+            return false;
+        }
+        
+        uint8_t ob[16]; 
+        memcpy(ob, (void*)target, 16);
+        
+        uint32_t* c = (uint32_t*)target;
+        c[0] = 0x58000050;  // LDR X16, #8
+        c[1] = 0xD61F0200;  // BR X16
+        *(uintptr_t*)(c+2) = hook;
+        
+        uintptr_t tr = (uintptr_t)malloc(64);
+        memcpy((void*)tr, ob, 16);
+        c = (uint32_t*)(tr+16);
+        c[0] = 0x58000050;
+        c[1] = 0xD61F0200;
+        *(uintptr_t*)(c+2) = target + 16;
+        
+        if(orig) *orig = tr;
+        
+        vm_protect(mach_task_self(), pg, ps, false, VM_PROT_READ|VM_PROT_EXECUTE);
+        sys_icache_invalidate((void*)target, 16);
+        sys_icache_invalidate((void*)tr, 32);
+        
+        // Проверяем что хук встал
+        first_word_after = *(uint32_t*)target;
+        log("[Hook] After hook: first word = 0x%08X (expected 0x58000050)", first_word_after);
+        
+        if(first_word_after == 0x58000050) {
+            log("[Hook] SUCCESS: hook installed at 0x%lx", (unsigned long)target);
+            return true;
+        } else {
+            log("[Hook] FAIL: bytes not written correctly");
+            return false;
+        }
     }
-
-    uint8_t ob[16];
-    memcpy(ob, (void*)target, 16);
-
-    uint32_t* c = (uint32_t*)target;
-    c[0] = 0x58000050;  // LDR X16, #8
-    c[1] = 0xD61F0200;  // BR X16
-    *(uintptr_t*)(c+2) = hook;
-
-    uintptr_t tr = (uintptr_t)malloc(64);
-    memcpy((void*)tr, ob, 16);
-    c = (uint32_t*)(tr+16);
-    c[0] = 0x58000050;
-    c[1] = 0xD61F0200;
-    *(uintptr_t*)(c+2) = target + 16;
-
-    if(orig) *orig = tr;
-    vm_protect(mach_task_self(), pg, ps, false, VM_PROT_READ|VM_PROT_EXECUTE);
-    sys_icache_invalidate((void*)target, 16);
-    sys_icache_invalidate((void*)tr, 32);
-
-    first_word_after = *(uint32_t*)target;
-    log("[Hook] After hook: first word = 0x%08X (expected 0x58000050)", first_word_after);
-
-    if(first_word_after == 0x58000050) {
-        log("[Hook] SUCCESS: hook installed at 0x%lx", (unsigned long)target);
-        return true;
-    } else {
-        log("[Hook] FAIL: bytes not written correctly");
-        return false;
-    }
-}
-
-typedef void (*SetInputs_t)(uintptr_t this_ptr, uintptr_t inputs, float dt);
-static SetInputs_t orig_set_inputs = nullptr;
-
-static void hk_set_inputs(uintptr_t pc, uintptr_t inputs, float dt) {
-    hook_calls++;
-    if(hook_calls <= 10) {
-        log("[HK] #%d pc=0x%lx inputs=0x%lx dt=%.3f",
-            hook_calls, (unsigned long)pc, (unsigned long)inputs, dt);
-    }
-
-    // Цепочка bunnyhop
-    if(valid(pc)) {
-        uintptr_t move = rd<uintptr_t>(pc + O_PC_MOVE);
-        if(valid(move)) {
-            uintptr_t trans = rd<uintptr_t>(move + O_MC_TRANS);
-            if(valid(trans)) {
-                uintptr_t jump = rd<uintptr_t>(trans + O_TP_JUMP);
-                if(valid(jump)) {
-                    c_jump_params = jump;
-                    if(g_bunnyhop) {
-                        float mult = (float)g_bhop_speed / 100.0f;
-                        wr<float>(jump + O_JP_BHOP_MULT, mult);
-                        wr<float>(jump + O_JP_BHOP_MAX, 999.0f);
-                        wr<float>(jump + O_JP_BUNNY_MAX, 999.0f);
-                        wr<bool>(jump + O_JP_BHOP_FLAG, true);
+    
+    typedef void (*SetInputs_t)(uintptr_t this_ptr, uintptr_t inputs, float dt);
+    static SetInputs_t orig_set_inputs = nullptr;
+    
+    static void hk_set_inputs(uintptr_t pc, uintptr_t inputs, float dt) {
+        hook_calls++;
+        
+        if(hook_calls <= 10) {
+            log("[HK] #%d pc=0x%lx inputs=0x%lx dt=%.3f",
+                hook_calls, (unsigned long)pc, (unsigned long)inputs, dt);
+        }
+        
+        // Цепочка bunnyhop
+        if(valid(pc)) {
+            uintptr_t move = rd<uintptr_t>(pc + O_PC_MOVE);
+            if(valid(move)) {
+                uintptr_t trans = rd<uintptr_t>(move + O_MC_TRANS);
+                if(valid(trans)) {
+                    uintptr_t jump = rd<uintptr_t>(trans + O_TP_JUMP);
+                    if(valid(jump)) {
+                        c_jump_params = jump;
+                        if(g_bunnyhop) {
+                            float mult = (float)g_bhop_speed / 100.0f;
+                            wr<float>(jump + O_JP_BHOP_MULT, mult);
+                            wr<float>(jump + O_JP_BHOP_MAX, 999.0f);
+                            wr<float>(jump + O_JP_BUNNY_MAX, 999.0f);
+                            wr<bool>(jump + O_JP_BHOP_FLAG, true);
+                        }
                     }
                 }
             }
+            
+            // GunController
+            uintptr_t weap = rd<uintptr_t>(pc + O_PC_WEAP);
+            if(valid(weap)) {
+                c_gun = rd<uintptr_t>(weap + 0x90); // WeaponryController.CurrentWeapon @ 0x90 (get_CurrentWeapon: ldr x0,[x0,#0x90])
+            }
         }
-        // GunController
-        uintptr_t weap = rd<uintptr_t>(pc + O_PC_WEAP);
-        if(valid(weap)) {
-            c_gun = rd<uintptr_t>(weap + O_WEAP_GUN);
+        
+        // Модификация PlayerInputs
+        if(inputs && valid(inputs)) {
+            if(g_bunnyhop) *(bool*)(inputs + PI_IS_TO_JUMP) = true;
+            if(g_wallbang) *(bool*)(inputs + PI_IS_TO_FIRE) = true;
+        }
+        
+        // Вызываем оригинал
+        if(orig_set_inputs) orig_set_inputs(pc, inputs, dt);
+    }
+    
+    static void norecoil() {
+        if(!g_norecoil || !valid(c_gun)) return;
+        wr<float>(c_gun + 0x1A0, 0.f);  // _recoilMult
+        wr<float>(c_gun + 0x1A4, 0.f);  // _accuracyMult
+    }
+    
+    static void fastfire() {
+        if(!g_fast_fire || !valid(c_gun)) return;
+        wr<float>(c_gun + 0xD8, 0.01f);  // _fireInterval
+    }
+    
+    static void init() {
+        if(g_ready) return;
+        
+        g_base = find_base();
+        g_ready = (g_base != 0);
+        
+        if(!g_ready) {
+            log("[Init] FAIL: UnityFramework base not found");
+            return;
+        }
+        
+        log("[Init] Base: 0x%lx", (unsigned long)g_base);
+        
+        ptr_set_inputs = g_base + RVA_SET_INPUTS;
+        log("[Init] SetInputs address: 0x%lx (RVA=0x%lx)", 
+            (unsigned long)ptr_set_inputs, RVA_SET_INPUTS);
+        
+        // Проверяем что адрес валидный
+        if(!valid(ptr_set_inputs)) {
+            log("[Init] FAIL: SetInputs address invalid");
+            return;
+        }
+        
+        // Устанавливаем хук
+        hook_installed = inline_hook(ptr_set_inputs, 
+                                      (uintptr_t)hk_set_inputs, 
+                                      (uintptr_t*)&orig_set_inputs);
+        
+        if(hook_installed) {
+            log("[Init] Hook installed successfully");
+        } else {
+            log("[Init] Hook installation failed");
         }
     }
-
-    // Модификация PlayerInputs
-    if(inputs && valid(inputs)) {
-        if(g_bunnyhop) *(bool*)(inputs + PI_IS_TO_JUMP) = true;
-        if(g_wallbang) *(bool*)(inputs + PI_IS_TO_FIRE) = true;
-    }
-
-    if(orig_set_inputs) orig_set_inputs(pc, inputs, dt);
-}
-
-static void norecoil() {
-    if(!g_norecoil || !valid(c_gun)) return;
-    wr<float>(c_gun + 0x1A0, 0.f);  // _recoilMult
-    wr<float>(c_gun + 0x1A4, 0.f);  // _accuracyMult
-}
-
-static void fastfire() {
-    if(!g_fast_fire || !valid(c_gun)) return;
-    wr<float>(c_gun + 0xD8, 0.01f);  // _fireInterval
-}
-
-static void init() {
-    if(g_ready) return;
-    g_base = find_base();
-    g_ready = (g_base != 0);
-    if(!g_ready) {
-        log("[Init] FAIL: UnityFramework base not found");
-        return;
-    }
-    log("[Init] Base: 0x%lx", (unsigned long)g_base);
-    ptr_set_inputs = g_base + RVA_SET_INPUTS;
-    log("[Init] SetInputs address: 0x%lx (RVA=0x%lx)",
-        (unsigned long)ptr_set_inputs, RVA_SET_INPUTS);
-
-    if(!valid(ptr_set_inputs)) {
-        log("[Init] FAIL: SetInputs address invalid");
-        return;
-    }
-
-    hook_installed = inline_hook(ptr_set_inputs,
-                                  (uintptr_t)hk_set_inputs,
-                                  (uintptr_t*)&orig_set_inputs);
-    if(hook_installed) {
-        log("[Init] Hook installed successfully");
-    } else {
-        log("[Init] Hook installation failed");
+    
+    static void update() {
+        if(!g_ready) init();
+        if(!g_ready) return;
+        
+        norecoil();
+        fastfire();
     }
 }
-
-static void update() {
-    if(!g_ready) init();
-    if(!g_ready) return;
-    norecoil();
-    fastfire();
-}
-}
-
 // ===== Аниматор =====
 static float anim_f(ImGuiID id, float target, float dur = 0.10f) {
     static std::unordered_map<ImGuiID,float> m;
@@ -239,6 +251,7 @@ static ImVec4 anim_v(ImGuiID id, ImVec4 target, float dur = 0.10f) {
     c.z += (target.z-c.z)*t; c.w += (target.w-c.w)*t;
     return c;
 }
+
 static ImFont* logo_font = nullptr;
 
 // ===== internal_toggle =====
@@ -448,6 +461,7 @@ static AntisocialGUIManager* sharedInst=nil;
 + (AntisocialGUIManager*)shared { if(!sharedInst) sharedInst=[[self alloc] init]; return sharedInst; }
 + (void)load { for(int i=1;i<=15;i++) dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(int64_t)(i*NSEC_PER_SEC)),dispatch_get_main_queue(),^{ [[AntisocialGUIManager shared] trySetup]; }); }
 - (UIWindow*)findKeyWindow { for(UIScene* s in UIApplication.sharedApplication.connectedScenes){ if(![s isKindOfClass:[UIWindowScene class]])continue; for(UIWindow* w in ((UIWindowScene*)s).windows) if(w.isKeyWindow) return w;} return nil; }
+
 - (void)setupFloatingIcon:(UIWindow*)kw {
     CGSize sc = kw.bounds.size;
     CGFloat size = 42.0f;
@@ -506,6 +520,7 @@ static AntisocialGUIManager* sharedInst=nil;
     [self.floatingIcon addGestureRecognizer:pan];
     [kw addSubview:self.floatingIcon];
 }
+
 - (void)handleIconPan:(UIPanGestureRecognizer*)pan {
     CGPoint translation = [pan translationInView:pan.view.superview];
     CGPoint newCenter = CGPointMake(pan.view.center.x + translation.x, pan.view.center.y + translation.y);
@@ -515,6 +530,7 @@ static AntisocialGUIManager* sharedInst=nil;
     pan.view.center = newCenter;
     [pan setTranslation:CGPointZero inView:pan.view.superview];
 }
+
 - (void)trySetup {
     if(self.hostView) return; UIWindow* kw=[self findKeyWindow]; if(!kw) return;
     CGFloat scale=[UIScreen mainScreen].scale; CGSize sc=kw.bounds.size;
@@ -553,32 +569,41 @@ static AntisocialGUIManager* sharedInst=nil;
     self.isMenuVisible=!self.isMenuVisible;
     if(!self.isMenuVisible){ImGui::GetIO().MouseDown[0]=false;ImGui::GetIO().MousePos=ImVec2(-FLT_MAX,-FLT_MAX);}
 }
+
 - (void)render {
     if(!self.isReady) return;
     ImGuiIO& io=ImGui::GetIO();
     float dt = io.DeltaTime;
+
+    // ===== АНИМАЦИЯ 1: ОТКРЫТИЕ/ЗАКРЫТИЕ ОКНА =====
     static float open_anim=0.f;
     float target_open = self.isMenuVisible ? 1.f : 0.f;
     open_anim += (target_open - open_anim) * ImClamp(dt/0.18f, 0.f, 1.f);
     if (open_anim < 0.001f) open_anim = 0.f;
     if (open_anim > 0.999f) open_anim = 1.f;
+
     bool should_show = self.isMenuVisible || open_anim > 0.005f;
     if (self.hostView.hidden == should_show) self.hostView.hidden = !should_show;
     self.hostView.userInteractionEnabled = self.isMenuVisible && open_anim > 0.95f;
     if (!should_show) return;
+
+    // ===== АНИМАЦИЯ 2: ПЕРЕКЛЮЧЕНИЕ ВКЛАДОК =====
     static float content_anim=1.f;
     static int last_tab=-1, last_sub=-1;
     if (last_tab != self.m_current || last_sub != self.m_sub) content_anim = 0.f;
     last_tab=self.m_current; last_sub=self.m_sub;
     content_anim += (1.f - content_anim) * ImClamp(dt/0.18f, 0.f, 1.f);
     if (content_anim > 0.999f) content_anim = 1.f;
+
     id<CAMetalDrawable> dr=[self.metalLayer nextDrawable]; if(!dr) return;
     MTLRenderPassDescriptor* rp=[MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture=dr.texture; rp.colorAttachments[0].loadAction=MTLLoadActionClear;
     rp.colorAttachments[0].storeAction=MTLStoreActionStore;
     rp.colorAttachments[0].clearColor=MTLClearColorMake(16/255.f,16/255.f,28/255.f,1.0f);
     ImGui_ImplMetal_NewFrame(rp); ImGui::NewFrame();
+
     hooks::update();
+    
     const float W=620,H=370,left=140,top=40;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize,0);
@@ -586,12 +611,16 @@ static AntisocialGUIManager* sharedInst=nil;
     ImGui::SetNextWindowPos(ImVec2(0,0), ImGuiCond_Always);
     ImGui::Begin("##main",0,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_NoBackground|ImGuiWindowFlags_NoBringToFrontOnFocus);
     {
+        // Анимация открытия/закрытия (всё окно)
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, open_anim);
+
         ImRect wr=ImGui::GetCurrentWindow()->Rect(); ImDrawList* dl=ImGui::GetWindowDrawList();
         int vs=dl->VtxBuffer.Size;
         dl->AddRectFilled(wr.Min,wr.Max,ImColor(16,16,28),ImGui::GetStyle().WindowRounding);
         int ve=dl->VtxBuffer.Size;
         ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl,vs,ve,wr.Min,wr.Max+ImVec2(600,600),IM_COL32(16,16,28,255),IM_COL32(27,15,61,255));
+
+        // ЛЕВЫЙ САЙДБАР
         ImGui::SetCursorPos(ImVec2(0,0));
         ImGui::BeginChild("##left",ImVec2(left,wr.GetHeight()),false);
         {
@@ -636,6 +665,8 @@ static AntisocialGUIManager* sharedInst=nil;
             dl->AddText(ImVec2(pr.Min.x+rad*2+12,pr.GetCenter().y-1),ImColor(245,215,66),"Premium");
             ImGui::EndChild();
         }
+
+        // ВЕРХНИЕ SUBTABS
         ImGui::SetCursorPos(ImVec2(left,0));
         ImGui::BeginChild("##top",ImVec2(ImGui::GetContentRegionAvail().x,top),false);
         {
@@ -646,21 +677,26 @@ static AntisocialGUIManager* sharedInst=nil;
                 ImVec2 ts=ImVec2(ImGui::CalcTextSize(sub[it]).x+20,top);
                 if(ImGui::InvisibleButton(sub[it],ts)){ self.m_sub=it; }
                 ImRect tr(cc+ImVec2(0,6),cc+ts-ImVec2(0,5));
-                ImVec4(220/255.f,220/255.f,220/255.f,1)
+                ImVec4 txt=anim_v(ImGui::GetID(sub[it]), (it==self.m_sub)?ImVec4(120/255.f,123/255.f,173/255.f,1):ImVec4(220/255.f,220/255.f,220/255.f,1));
                 ImVec2 tsz=ImGui::CalcTextSize(sub[it]);
                 dl->AddText(tr.GetCenter()-tsz/2,ImGui::ColorConvertFloat4ToU32(txt),sub[it]);
                 ImGui::SameLine(0,0);
             }
             ImGui::EndChild();
         }
+
+        // разделители
         dl->AddLine(ImVec2(wr.Min.x+left,wr.Min.y+top),ImVec2(wr.Max.x,wr.Min.y+top),ImColor(41,43,55,80),1);
         dl->AddLine(ImVec2(wr.Min.x+left,wr.Min.y+top),ImVec2(wr.Min.x+left,wr.Max.y),ImColor(25,25,35,40),1);
+
+        // ===== КОНТЕНТ с анимацией переключения вкладок =====
         ImGui::PushStyleVar(ImGuiStyleVar_Alpha, content_anim);
         ImGui::SetCursorPos(ImVec2(left+11, top+10 + (25.0f*(1.0f-content_anim))));
         float availW = W - left - 22;
         float colw = (availW - 10) * 0.5f;
         float colh = H - top - 20;
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing,ImVec2(10,10));
+
         ImGui::BeginChild("##c1",ImVec2(colw,colh),false,ImGuiWindowFlags_NoScrollbar);
         {
             if(self.m_sub==0){
@@ -680,7 +716,7 @@ static AntisocialGUIManager* sharedInst=nil;
                     internal_toggle("BunnyHop", &g_bunnyhop);
                     if (g_bunnyhop) {
                         slider_int("BHop Speed", &g_bhop_speed, 100, 300);
-                    }
+                        }
                     end_category();
                 } else if(self.m_current==4){
                     begin_category("Misc"); internal_toggle("Offscreen",&g_offscreen); internal_toggle("Fast Drop",&g_fast_drop); end_category();
@@ -717,26 +753,39 @@ static AntisocialGUIManager* sharedInst=nil;
                 } else if(self.m_current==3){
                     begin_category("Strafe"); internal_toggle("Auto Strafe",&g_auto_strafe); end_category();
                 } else if(self.m_current==4){
-                    begin_category("Debug");
-                    ImGui::TextColored(hooks::g_ready ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1),
-                                       "Base: 0x%lx", (unsigned long)hooks::g_base);
-                    ImGui::Text("SetInputs: 0x%lx", (unsigned long)hooks::ptr_set_inputs);
-                    ImGui::TextColored(hooks::hook_installed ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1),
-                                       "Hook: %s", hooks::hook_installed ? "INSTALLED" : "FAILED");
-                    ImGui::Text("Before: 0x%08X", hooks::first_word_before);
-                    ImGui::Text("After:  0x%08X", hooks::first_word_after);
-                    ImGui::TextColored(hooks::first_word_after == 0x58000050 ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1),
-                                       "Bytes: %s", hooks::first_word_after == 0x58000050 ? "OK" : "WRONG");
-                    ImGui::Separator();
-                    ImGui::Text("JumpParams: 0x%lx", (unsigned long)hooks::c_jump_params);
-                    ImGui::Text("Gun: 0x%lx", (unsigned long)hooks::c_gun);
-                    ImGui::Separator();
-                    ImGui::TextColored(hooks::hook_calls > 0 ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1),
-                                       "Hook calls: %d", hooks::hook_calls);
-                    ImGui::Text("Speed mult: %.2fx", (float)g_bhop_speed / 100.f);
-                    end_category();
+                 begin_category("Debug");
+    
+                 // Base и хук
+                 ImGui::TextColored(hooks::g_ready ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1), 
+                                    "Base: 0x%lx", (unsigned long)hooks::g_base);
+                 ImGui::Text("SetInputs: 0x%lx", (unsigned long)hooks::ptr_set_inputs);
+    
+    // Статус хука
+                 ImGui::TextColored(hooks::hook_installed ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1),
+                                    "Hook: %s", hooks::hook_installed ? "INSTALLED" : "FAILED");
+    
+    // Проверка байтов
+                 ImGui::Text("Before: 0x%08X", hooks::first_word_before);
+                 ImGui::Text("After:  0x%08X", hooks::first_word_after);
+                 ImGui::TextColored(hooks::first_word_after == 0x58000050 ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1),
+                       "Bytes: %s", hooks::first_word_after == 0x58000050 ? "OK" : "WRONG");
+    
+                 ImGui::Separator();
+    
+    // Цепочка
+                 ImGui::Text("JumpParams: 0x%lx", (unsigned long)hooks::c_jump_params);
+                 ImGui::Text("Gun: 0x%lx", (unsigned long)hooks::c_gun);
+    
+                 ImGui::Separator();
+    
+    // Счётчики
+                 ImGui::TextColored(hooks::hook_calls > 0 ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1),
+                       "Hook calls: %d", hooks::hook_calls);
+                 ImGui::Text("Speed mult: %.2fx", (float)g_bhop_speed / 100.f);
+    
+                 end_category();
                 }
-            } else {
+                } else {
                 if(self.m_current==0){
                     begin_category("Visuals Adv"); internal_toggle("Outline",&g_esp_box); end_category();
                 } else if(self.m_current==1){
@@ -757,8 +806,10 @@ static AntisocialGUIManager* sharedInst=nil;
             }
             ImGui::EndChild();
         }
-        ImGui::PopStyleVar();
-        ImGui::PopStyleVar();
+        ImGui::PopStyleVar();   // content_anim
+        ImGui::PopStyleVar();   // ItemSpacing
+
+        // drag
         ImVec2 mp=io.MousePos;
         bool inBar=(mp.x>=left&&mp.x<=W&&mp.y>=0&&mp.y<=top);
         if(inBar&&ImGui::IsMouseClicked(0)){
@@ -773,10 +824,12 @@ static AntisocialGUIManager* sharedInst=nil;
                                         self.menuOffset.y+(target.y-self.menuOffset.y)*0.25);
             self.hostView.frame=CGRectMake(self.menuOffset.x,self.menuOffset.y,W,H);
         } else if(!ImGui::IsMouseDown(0)) self.isDragging=NO;
-        ImGui::PopStyleVar();
+
+        ImGui::PopStyleVar();   // open_anim
         ImGui::End();
     }
     ImGui::PopStyleVar(2);
+
     ImGui::Render();
     id<MTLCommandBuffer> cb=[self.commandQueue commandBuffer];
     id<MTLRenderCommandEncoder> en=[cb renderCommandEncoderWithDescriptor:rp];
