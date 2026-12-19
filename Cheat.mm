@@ -646,7 +646,7 @@ static AntisocialGUIManager* sharedInst=nil;
                 ImVec2 ts=ImVec2(ImGui::CalcTextSize(sub[it]).x+20,top);
                 if(ImGui::InvisibleButton(sub[it],ts)){ self.m_sub=it; }
                 ImRect tr(cc+ImVec2(0,6),cc+ts-ImVec2(0,5));
-                ImVec4 txt=anim_v(ImGui::GetID(sub[it]), (it==self.m_sub)?ImVec4(120/255.f,123/255.f,173/255.f,1):ImVec4(220/255.f,220/220/255.f,1));
+                ImVec4(220/255.f,220/255.f,220/255.f,1)
                 ImVec2 tsz=ImGui::CalcTextSize(sub[it]);
                 dl->AddText(tr.GetCenter()-tsz/2,ImGui::ColorConvertFloat4ToU32(txt),sub[it]);
                 ImGui::SameLine(0,0);
