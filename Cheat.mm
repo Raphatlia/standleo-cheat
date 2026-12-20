@@ -1,4 +1,4 @@
-#import <UIKit/UIKit.h>
+ #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #include "imgui.h"
@@ -13,6 +13,14 @@
 #include <functional>
 #include <unordered_map>
 #include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <mach-o/loader.h>
+#include <sys/mman.h>
+#include <pthread.h>
+#include <cerrno>
+#include <cstdarg>
+#include <algorithm>
+#include <utility>
 #include <cstring>
 #include <libkern/OSCacheControl.h>
 #include <dlfcn.h>
@@ -36,8 +44,7 @@ namespace hooks {
     static bool g_ready = false;
     static int hook_calls = 0;
     static bool hook_installed = false;
-    
-    // Offsets из dump.cs (подтверждённые)
+
     static const uint32_t O_PC_MOVE = 0xA8;
     static const uint32_t O_MC_TRANS = 0x70;
     static const uint32_t O_TP_JUMP = 0x38;
@@ -46,26 +53,37 @@ namespace hooks {
     static const uint32_t O_JP_BUNNY_MAX = 0x2C;
     static const uint32_t O_JP_BHOP_FLAG = 0xA4;
     static const uint32_t O_PC_WEAP = 0x98;
-    
+
     static const uint32_t PI_IS_TO_JUMP = 0x23;
     static const uint32_t PI_IS_TO_FIRE = 0x22;
-    
-    static const uintptr_t RVA_SET_INPUTS = 0x1DF2BD4; // PlayerController.SetInputs (STANDLEO 3.8 / global-metadata v31)
-    
+
+    static const uintptr_t RVA_SET_INPUTS = 0x1DF2BD4; // PlayerController.SetInputs (STANDLEO 3.8)
+
     static uintptr_t ptr_set_inputs = 0;
     static uintptr_t c_jump_params = 0;
     static uintptr_t c_gun = 0;
     static uint32_t first_word_before = 0;
     static uint32_t first_word_after = 0;
-    
+
+    static uintptr_t g_hook_data = 0;
+    static uintptr_t g_tramp_addr = 0;
+    static const char* g_tramp_mode = "none";
+    static int g_last_kr = 0;
+    static int g_last_errno = 0;
+
     static FILE* log_f = nullptr;
     static void log(const char* fmt, ...) {
-        if (!log_f) log_f = fopen("/tmp/standleo_cheat.log", "w");
-        if (!log_f) return;
-        va_list a; va_start(a, fmt); vfprintf(log_f, fmt, a); va_end(a);
-        fprintf(log_f, "\n"); fflush(log_f);
+        char buf[512];
+        va_list a; va_start(a, fmt); vsnprintf(buf, sizeof(buf), fmt, a); va_end(a);
+        if (!log_f) {
+            NSString* path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"standleo_cheat.log"];
+            log_f = fopen([path fileSystemRepresentation], "a");
+            if (!log_f) log_f = fopen("/tmp/standleo_cheat.log", "a");
+        }
+        if (log_f) { fprintf(log_f, "%s\n", buf); fflush(log_f); }
+        NSLog(@"[standleo] %s", buf);
     }
-    
+
     static uintptr_t find_base() {
         for (uint32_t i = 0; i < _dyld_image_count(); i++) {
             const char* n = _dyld_get_image_name(i);
@@ -74,76 +92,39 @@ namespace hooks {
         }
         return 0;
     }
-    
+
+    static uintptr_t find_segment(const char* want) {
+        if (!g_base) return 0;
+        struct mach_header_64* mh = (struct mach_header_64*)g_base;
+        if (mh->magic != MH_MAGIC_64) return 0;
+        uintptr_t base = (uintptr_t)mh;
+        struct load_command* lc = (struct load_command*)(base + sizeof(struct mach_header_64));
+        for (uint32_t i = 0; i < mh->ncmds; i++) {
+            if (lc->cmd == LC_SEGMENT_64) {
+                struct segment_command_64* seg = (struct segment_command_64*)lc;
+                if (strncmp(seg->segname, want, 16) == 0)
+                    return base + (uintptr_t)seg->vmaddr;
+            }
+            lc = (struct load_command*)((uintptr_t)lc + lc->cmdsize);
+        }
+        return 0;
+    }
+
     static bool valid(uintptr_t p) { return p > 0x100000000ull && p < 0x7fffffffffull; }
     template<typename T> static T rd(uintptr_t a) { return valid(a)?*(T*)a:T(0); }
     template<typename T> static bool wr(uintptr_t a, T v) { if(!valid(a)) return false; *(T*)a=v; return true; }
-    
-    static bool inline_hook(uintptr_t target, uintptr_t hook, uintptr_t* orig) {
-        if(!valid(target)) {
-            log("[Hook] FAIL: invalid target 0x%lx", (unsigned long)target);
-            return false;
-        }
-        
-        // Сохраняем оригинальные байты ДО хука
-        first_word_before = *(uint32_t*)target;
-        log("[Hook] Before hook: first word = 0x%08X", first_word_before);
-        
-        vm_size_t ps=4096; 
-        uintptr_t pg=target&~(ps-1);
-        kern_return_t kr = vm_protect(mach_task_self(), pg, ps, false, 
-                                       VM_PROT_READ|VM_PROT_WRITE|VM_PROT_EXECUTE);
-        if(kr != KERN_SUCCESS) {
-            log("[Hook] FAIL: vm_protect error %d", kr);
-            return false;
-        }
-        
-        uint8_t ob[16]; 
-        memcpy(ob, (void*)target, 16);
-        
-        uint32_t* c = (uint32_t*)target;
-        c[0] = 0x58000050;  // LDR X16, #8
-        c[1] = 0xD61F0200;  // BR X16
-        *(uintptr_t*)(c+2) = hook;
-        
-        uintptr_t tr = (uintptr_t)malloc(64);
-        memcpy((void*)tr, ob, 16);
-        c = (uint32_t*)(tr+16);
-        c[0] = 0x58000050;
-        c[1] = 0xD61F0200;
-        *(uintptr_t*)(c+2) = target + 16;
-        
-        if(orig) *orig = tr;
-        
-        vm_protect(mach_task_self(), pg, ps, false, VM_PROT_READ|VM_PROT_EXECUTE);
-        sys_icache_invalidate((void*)target, 16);
-        sys_icache_invalidate((void*)tr, 32);
-        
-        // Проверяем что хук встал
-        first_word_after = *(uint32_t*)target;
-        log("[Hook] After hook: first word = 0x%08X (expected 0x58000050)", first_word_after);
-        
-        if(first_word_after == 0x58000050) {
-            log("[Hook] SUCCESS: hook installed at 0x%lx", (unsigned long)target);
-            return true;
-        } else {
-            log("[Hook] FAIL: bytes not written correctly");
-            return false;
-        }
-    }
-    
-    typedef void (*SetInputs_t)(uintptr_t this_ptr, uintptr_t inputs, float dt);
-    static SetInputs_t orig_set_inputs = nullptr;
-    
+
+    // Called from the static ARM64 stub in __HOOK_TEXT (UnityFramework) through the
+    // function pointer stored at __HOOK_DATA[0]. The stub runs the original prologue
+    // and jumps back to SetInputs+0x10, so we must NOT call the original here.
     static void hk_set_inputs(uintptr_t pc, uintptr_t inputs, float dt) {
         hook_calls++;
-        
+
         if(hook_calls <= 10) {
             log("[HK] #%d pc=0x%lx inputs=0x%lx dt=%.3f",
                 hook_calls, (unsigned long)pc, (unsigned long)inputs, dt);
         }
-        
-        // Цепочка bunnyhop
+
         if(valid(pc)) {
             uintptr_t move = rd<uintptr_t>(pc + O_PC_MOVE);
             if(valid(move)) {
@@ -162,78 +143,72 @@ namespace hooks {
                     }
                 }
             }
-            
-            // GunController
+
             uintptr_t weap = rd<uintptr_t>(pc + O_PC_WEAP);
             if(valid(weap)) {
-                c_gun = rd<uintptr_t>(weap + 0x90); // WeaponryController.CurrentWeapon @ 0x90 (get_CurrentWeapon: ldr x0,[x0,#0x90])
+                c_gun = rd<uintptr_t>(weap + 0x90); // WeaponryController.CurrentWeapon @ 0x90
             }
         }
-        
-        // Модификация PlayerInputs
+
         if(inputs && valid(inputs)) {
             if(g_bunnyhop) *(bool*)(inputs + PI_IS_TO_JUMP) = true;
             if(g_wallbang) *(bool*)(inputs + PI_IS_TO_FIRE) = true;
         }
-        
-        // Вызываем оригинал
-        if(orig_set_inputs) orig_set_inputs(pc, inputs, dt);
     }
-    
+
     static void norecoil() {
         if(!g_norecoil || !valid(c_gun)) return;
         wr<float>(c_gun + 0x1A0, 0.f);  // _recoilMult
         wr<float>(c_gun + 0x1A4, 0.f);  // _accuracyMult
     }
-    
+
     static void fastfire() {
         if(!g_fast_fire || !valid(c_gun)) return;
         wr<float>(c_gun + 0xD8, 0.01f);  // _fireInterval
     }
-    
-    static void init() {
-        if(g_ready) return;
-        
-        g_base = find_base();
-        g_ready = (g_base != 0);
-        
-        if(!g_ready) {
-            log("[Init] FAIL: UnityFramework base not found");
+
+    static void install() {
+        if(!g_base) g_base = find_base();
+        if(!g_base) { g_ready = false; return; }
+        g_ready = true;
+
+        if(!ptr_set_inputs) ptr_set_inputs = g_base + RVA_SET_INPUTS;
+        if(!g_hook_data) g_hook_data = find_segment("__HOOK_DATA");
+        if(!g_hook_data) {
+            log("[Init] FAIL: __HOOK_DATA segment not found in UnityFramework");
             return;
         }
-        
-        log("[Init] Base: 0x%lx", (unsigned long)g_base);
-        
-        ptr_set_inputs = g_base + RVA_SET_INPUTS;
-        log("[Init] SetInputs address: 0x%lx (RVA=0x%lx)", 
-            (unsigned long)ptr_set_inputs, RVA_SET_INPUTS);
-        
-        // Проверяем что адрес валидный
-        if(!valid(ptr_set_inputs)) {
-            log("[Init] FAIL: SetInputs address invalid");
-            return;
+        if(!g_tramp_addr) g_tramp_addr = find_segment("__HOOK_TEXT");
+        if(!first_word_before) {
+            first_word_before = *(volatile uint32_t*)ptr_set_inputs;
+            first_word_after = first_word_before;
         }
-        
-        // Устанавливаем хук
-        hook_installed = inline_hook(ptr_set_inputs, 
-                                      (uintptr_t)hk_set_inputs, 
-                                      (uintptr_t*)&orig_set_inputs);
-        
-        if(hook_installed) {
-            log("[Init] Hook installed successfully");
-        } else {
-            log("[Init] Hook installation failed");
+        if(!hook_installed) {
+            volatile uintptr_t* slot = (volatile uintptr_t*)g_hook_data;
+            *slot = (uintptr_t)&hk_set_inputs;
+            __sync_synchronize();
+            hook_installed = (*slot == (uintptr_t)&hk_set_inputs);
+            g_tramp_mode = hook_installed ? "static-__HOOK_TEXT" : "slot-fail";
+            log("[Init] base=0x%lx SetInputs=0x%lx hook_data=0x%lx stub=0x%lx slot=0x%lx ok=%d",
+                (unsigned long)g_base, (unsigned long)ptr_set_inputs,
+                (unsigned long)g_hook_data, (unsigned long)g_tramp_addr,
+                (unsigned long)*slot, (int)hook_installed);
         }
     }
-    
+
     static void update() {
-        if(!g_ready) init();
+        if(!hook_installed) install();
         if(!g_ready) return;
-        
+
         norecoil();
         fastfire();
     }
 }
+
+__attribute__((constructor)) static void standleo_static_hook_ctor() {
+    hooks::update();
+}
+
 // ===== Аниматор =====
 static float anim_f(ImGuiID id, float target, float dur = 0.10f) {
     static std::unordered_map<ImGuiID,float> m;
@@ -572,6 +547,7 @@ static AntisocialGUIManager* sharedInst=nil;
 
 - (void)render {
     if(!self.isReady) return;
+    hooks::update(); // каждый кадр, независимо от того, открыто ли меню
     ImGuiIO& io=ImGui::GetIO();
     float dt = io.DeltaTime;
 
@@ -602,8 +578,6 @@ static AntisocialGUIManager* sharedInst=nil;
     rp.colorAttachments[0].clearColor=MTLClearColorMake(16/255.f,16/255.f,28/255.f,1.0f);
     ImGui_ImplMetal_NewFrame(rp); ImGui::NewFrame();
 
-    hooks::update();
-    
     const float W=620,H=370,left=140,top=40;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding,ImVec2(0,0));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize,0);
@@ -763,6 +737,9 @@ static AntisocialGUIManager* sharedInst=nil;
     // Статус хука
                  ImGui::TextColored(hooks::hook_installed ? ImVec4(0,1,0,1) : ImVec4(1,0,0,1),
                                     "Hook: %s", hooks::hook_installed ? "INSTALLED" : "FAILED");
+                 ImGui::Text("Tramp: %s", hooks::g_tramp_mode);
+                 ImGui::Text("Tramp addr: 0x%lx", (unsigned long)hooks::g_tramp_addr);
+                 ImGui::Text("kr=%d errno=%d", hooks::g_last_kr, hooks::g_last_errno);
     
     // Проверка байтов
                  ImGui::Text("Before: 0x%08X", hooks::first_word_before);
